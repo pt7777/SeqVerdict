@@ -1,0 +1,8 @@
+Microsoft Visual C++ runtime (msvcp140.dll, vcruntime140.dll, vcruntime140_1.dll)
+
+llama.cpp for Windows (llama\cpu\, llama\vulkan\) needs the Visual C++ runtime 14.50 or newer. So that the
+package runs without installation, these three files lie next to llama-server.exe (app-local deployment, as
+Microsoft provides for the files of the Visual C++ Redistributable). The Microsoft license terms for the Visual C++
+Redistributable apply. If the runtime is installed centrally on a PC (IT), the app-local files are still loaded
+first; they must therefore be at least as new as the version used to build llama.cpp (the build script checks this).
+Source of the files: C:\Windows\System32 of the Windows PC that built the package (version in ORIGIN.txt).

@@ -1,0 +1,6 @@
+Microsoft Universal C Runtime (ucrtbase.dll, api-ms-win-*.dll)
+
+Windows 10 and 11 contain the Universal C Runtime themselves and always use their own copy; the copies in this
+package only matter on older Windows versions. They are unchanged Microsoft redistributable files (app-local
+deployment); ORIGIN.txt names where they lie in the package. The Microsoft license terms for these
+redistributable files apply.

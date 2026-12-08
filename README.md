@@ -1,0 +1,211 @@
+# SeqVerdict
+
+A research tool that reads VCF files and uses the local DNA language model
+([Carbon-X](https://huggingface.co/HuggingFaceBio/Carbon-X)) to classify each variant as benign or pathogenic.
+It exports an Excel file containing every VCF record and its verdict. SeqVerdict supports germline and somatic variants,
+and both GRCh38 (hg38) and hg19.
+
+**For research only. Not a diagnostic tool, not a medical device, not clinically validated.**
+
+- All processing takes place on your computer (using the CPU or a graphics card via [llama.cpp](https://github.com/ggml-org/llama.cpp)).
+  Your VCF files and results never leave the machine. Internet access is only needed to download files:
+  the model from Hugging Face, reference genomes from UCSC, and ClinVar data from NCBI.
+- Optional ClinVar pre-screening: variants with a clear ClinVar classification are assigned that classification from a local
+  copy of ClinVar and bypass the model. All other variants are sent to the model.
+- A prebuilt Windows application is available. You can also run SeqVerdict from source on Windows or Linux, either with
+  the graphical interface or from the command line.
+
+![SeqVerdict main window](docs/screenshot.png)
+
+## The model: Carbon-X
+
+Carbon-X is an open language model for DNA and natural language with 14.8 billion parameters, built on Qwen3-14B and
+released on 22 October 2026 by Hugging Face (organization HuggingFaceBio) together with the Zhongguancun Academy
+(Beijing) and the Telethon Institute of Genetics and Medicine (TIGEM) / University of Naples Federico II. A hybrid
+tokenizer represents DNA as fixed 6-base tokens alongside the normal text vocabulary, so one model can read text and
+DNA sequences together and answer questions about them, including whether a variant in a sequence window looks
+benign or pathogenic. The model weights, the complete training dataset (FineDNA, 955 GB) and the training recipes
+are published under Apache-2.0, which is what makes a fully offline tool like SeqVerdict possible.
+
+SeqVerdict is an independent application. Its author is not affiliated with the Carbon-X project or with the
+organizations behind it (Hugging Face, Zhongguancun Academy, TIGEM) and did not contribute to the model's
+development. Carbon-X is used only as the classification component of this tool.
+
+Sources:
+
+- [Carbon-X model card](https://huggingface.co/HuggingFaceBio/Carbon-X) and
+  [FineDNA training dataset](https://huggingface.co/datasets/HuggingFaceBio/FineDNA) (Hugging Face)
+- [Training code and recipes](https://github.com/huggingface/carbon) (GitHub: huggingface/carbon)
+- L. Ben Allal et al., *Carbon: Decoding the Language of Life*, bioRxiv 2026 – technical report of the Carbon model
+  family (Carbon-X itself has no separate paper):
+  [DOI 10.64898/2026.05.22.727119](https://www.biorxiv.org/content/10.64898/2026.05.22.727119v1)
+- MarkTechPost, 25 October 2026: [Hugging Face Releases Carbon-X, a 14B Open DNA Language
+  Model](https://www.marktechpost.com/2026/10/25/hugging-face-carbon-x-14b-dna-language-model)
+
+## How it works
+
+1. Each VCF record is split into alleles. Records without an assessable variant (ALT `.`, `<DEL>`, `*` …) are kept and
+   marked as "not assessable". The REF base is checked against the reference genome.
+2. Optional: each allele is normalized (shortest representation, left-aligned) and looked up in ClinVar. A variant is
+   considered **clear** only if there is exactly one ClinVar record, its germline classification is pathogenic, likely
+   pathogenic, benign or likely benign (or a combined term), it has at least 2 review stars, and ClinVar's somatic fields
+   (ONC, SCI) do not contradict that classification. Clear variants receive ClinVar's classification and are not sent
+   to the model.
+3. All other variants are sent to Carbon-X as a pair of DNA sequences (reference and variant), covering ±2000 bases
+   around the variant on the plus strand. The model answers "benign" or "pathogenic". `P_pathogenic` is calculated from
+   the probabilities of the first answer word. It is not calibrated and is intended only for sorting.
+4. Results are saved after every variant in a `.jsonl` file alongside the VCF, so a run can be cancelled and resumed.
+   The Excel file `<VCF name>.<model file>.xlsx` is saved in the same directory.
+
+The model sees only the sequence; it receives no gene information or annotations. It can miscount bases, and any optional
+reasoning text may describe the variant incorrectly.
+
+## Windows: download and start
+
+1. Download `SeqVerdict-<version>-windows.zip` from [Releases](../../releases), unpack it (a local drive is recommended),
+   and double-click `SeqVerdict.exe`. No installation or administrator rights are required. The application is not signed:
+   if Windows displays the warning "Windows protected your PC", choose "More info" → "Run anyway".
+2. The package does not include a model or reference genomes. On first launch, the "Download…" dialog opens. It offers:
+   - Carbon-X **Q5_K_M** (11.1 GB, recommended), Q8_0 (15.8 GB, for graphics cards with more memory) or Q4_K_M (9.6 GB)
+   - reference genomes hg38 and hg19 from UCSC (about 0.8 GB each)
+   - optional ClinVar data for GRCh38 from NCBI (about 200 MB; the search index requires about 300 MB of additional space)
+
+   Every file is verified (SHA-256 for models, MD5 for genomes and ClinVar). Downloads can be resumed. To set up the
+   application without an internet connection, download the files in a browser and select them using "Use a file…".
+3. Select a VCF file and click Start. The first time you use a graphics card, a brief device test (1–5 min) selects the
+   faster option: the graphics card via Vulkan or the CPU.
+
+The package README (`README.txt`) explains all buttons, columns and folders.
+
+## Run from source (Windows or Linux)
+
+Requirements: Python 3.12 or newer (tested with 3.12 and 3.14), with tkinter for the graphical interface
+(on Linux, for example, install the `python3-tk` package), and llama.cpp release **b12774**
+([release page](https://github.com/ggml-org/llama.cpp/releases/tag/b12774); file names and SHA-256 checksums are listed in
+`seqverdict/llama_version.json`). Other llama.cpp builds may work, but have not been tested.
+
+The program expects its data directories **one level above** the `seqverdict/` source folder, in the repository root:
+
+```
+SeqVerdict/
+  seqverdict/          source code
+  llama/cpu/           llama-server for the CPU
+  llama/vulkan/        llama-server with Vulkan (optional, graphics card)
+  models/              carbon-x-*.gguf
+  genome/              hg38.2bit, hg19.2bit
+  sources/clinvar/     ClinVar file and index per week (optional)
+```
+
+Linux:
+
+```sh
+git clone https://github.com/pt7777/SeqVerdict.git
+cd SeqVerdict
+python3 -m venv .venv && .venv/bin/pip install -r seqverdict/requirements.txt
+mkdir -p llama/cpu llama/vulkan
+tar -xzf llama-b12774-bin-ubuntu-x64.tar.gz -C llama/cpu --strip-components=1
+tar -xzf llama-b12774-bin-ubuntu-vulkan-x64.tar.gz -C llama/vulkan --strip-components=1   # optional
+.venv/bin/python seqverdict/seqverdict_gui.py
+```
+
+Windows (PowerShell): create the environment with `py -m venv .venv`, then install the requirements with
+`.venv\Scripts\pip install -r seqverdict\requirements.txt`. Unpack `llama-b12774-bin-win-cpu-x64.zip` into
+`llama\cpu\` and `llama-b12774-bin-win-vulkan-x64.zip` into `llama\vulkan\`. Start the program with
+`.venv\Scripts\python seqverdict\seqverdict_gui.py`.
+
+The graphical interface downloads the model, reference genomes and ClinVar data as described above.
+
+### Command-line use (without the GUI)
+
+Download the model and reference genome manually (checksums are listed in `seqverdict/seqverdict_download.py`):
+
+```sh
+mkdir -p models genome
+curl -L -o models/carbon-x-q5_k_m.gguf https://huggingface.co/HuggingFaceBio/Carbon-X-GGUF/resolve/main/carbon-x-q5_k_m.gguf
+curl -L -o genome/hg38.2bit https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.2bit
+.venv/bin/python seqverdict/clinvar_stage.py download --assembly genome/hg38.2bit       # optional ClinVar pre-stage
+.venv/bin/python seqverdict/seqverdict_core.py sample.vcf.gz --check-only               # genome version, REF check
+.venv/bin/python seqverdict/seqverdict_core.py sample.vcf.gz --llama-server llama/cpu/llama-server \
+    --model-file models/carbon-x-q5_k_m.gguf --clinvar auto
+```
+
+To use a graphics card, add `--llama-server llama/vulkan/llama-server --gpu`. For all available options, run
+`seqverdict_core.py --help`.
+
+## Speed
+
+Median processing time per variant with Carbon-X Q5_K_M and a sequence context of ±2000 bases. Verdict only; 22 variants,
+all processed by the model (ClinVar pre-screening off); llama.cpp b12774. Measured with SeqVerdict 0.5.7 on Windows and
+0.5.8 on Linux. Later versions do not change the computation.
+
+| Hardware | OS | Device | s / variant | ≈ h per 1000 variants |
+|---|---|---|---|---|
+| Intel Core i5-9400F + AMD Radeon RX 7600 | Windows 11 | graphics card (Vulkan, 23 of 41 layers) | 6.5 | 1.8 |
+| Intel Core i5-9400F + AMD Radeon RX 7600 | Linux | graphics card (Vulkan, 26 of 41 layers) | 6.9 | 1.9 |
+| AMD Ryzen 7 5800X (8 cores) | Windows 11 | CPU | 30.1 | 8.4 |
+| AMD Ryzen 7 5800X (8 cores) | Linux | CPU | 33.4 | 9.3 |
+| Intel Core i7-1370P (laptop) | Windows 11 | CPU | 57.2 | 16 |
+| Intel Core i5-9400F (6 cores) | Windows 11 | CPU | 76.4 | 21 |
+| Intel Core i5-9400F (6 cores) | Linux | CPU | 76.2 | 21 |
+| laptop, 8 GB RAM + NVIDIA GTX 1650 (4 GB) | Linux | graphics card (Vulkan, 8 of 41 layers) | 124 | 34 |
+
+Windows and Linux produced the same verdicts (22/22). With 8 GB RAM, the Q5_K_M model (11.1 GB) does not fit in memory
+and runs very slowly. CPU processing requires substantially more RAM than the model file itself. Variants classified during
+the ClinVar pre-screening do not require model inference time.
+
+## Hit rate
+
+Test set: 1,000 real ClinVar variants from GRCh38, with 200 in each category: pathogenic, likely pathogenic, VUS, likely
+benign and benign (928 SNVs, 69 indels, 3 MNVs). The ClinVar classification is the reference label. VUS variants have no
+benign/pathogenic reference label and are excluded, leaving 800 variants: 400 pathogenic/likely pathogenic and 400
+benign/likely benign. A hit is a "pathogenic" prediction for P/LP or a "benign" prediction for B/LB. Results are for
+Carbon-X alone (ClinVar pre-screening off), llama.cpp b12774, using a graphics card.
+
+| Model file | Sequence context (bp) | Hits | Hit rate | Sensitivity | Specificity |
+|---|---|---|---|---|---|
+| Q5_K_M (default) | ±2000 (default) | 600/800 | **75 %** | 81 % | 69 % |
+| Q8_0 | ±2000 | 602/800 | 75 % | 78 % | 72 % |
+| Q8_0 | ±500 | 552/800 | 69 % | 60 % | 78 % |
+| Q4_K_M | ±500 | 535/800 | 67 % | 55 % | 79 % |
+
+- Q5_K_M and Q8_0 perform similarly with a ±2000-base context (McNemar p = 0.88). For Q8_0, ±2000 performs better than
+  ±500 (p < 0.001).
+- CPU and graphics card predictions match for 730 of 737 variants (Q8_0, ±500).
+- Other prompt formats (variant position given as text or marked in the sequence) performed close to chance (46–52 %) and
+  are not used.
+
+**ClinVar pre-screening.** Of the 4,621,475 alleles in ClinVar GRCh38 (release 2026-11-29), 458,322 (9.9 %) meet the
+**clear** criteria above and are assigned ClinVar's classification. In a set of 22 somatic hotspot variants, 14 met the
+criteria. The model's hit rate on variants passed on for model classification will be reported separately.
+
+**Limitations.** ClinVar is a collection of submissions, not a verified ground truth. The test variants come from ClinVar.
+Carbon-X's complete training dataset (FineDNA) is public and does not list ClinVar as a source, so training on ClinVar is
+not documented. However, FineDNA does contain variant-effect examples (single-nucleotide variants labelled benign or
+pathogenic) whose label origin is not documented, and the described decontamination of the training data covers
+Carbon-X's own benchmarks, not ClinVar. Overlap between training and test variants therefore cannot be ruled out, and
+the hit rates may be optimistic. The test set is mostly germline, and hg19 was not tested. On its own benchmarks, the
+model documentation reports 70–85 % on variant-effect tasks (FrontierVEP 70.4 %, BioReason Coding 74.9 %, BioReason
+Non-SNV 85.1 %) and 29.8 % on GenomeQA splice-site questions.
+
+## Tests
+
+```sh
+.venv/bin/pip install -r seqverdict/requirements-test.txt     # Pillow, used only for GUI smoke-test screenshots
+.venv/bin/python seqverdict/test_core.py
+.venv/bin/python seqverdict/test_clinvar_stage.py
+.venv/bin/python seqverdict/test_devices.py
+.venv/bin/python seqverdict/test_download.py
+.venv/bin/python seqverdict/smoke_test_gui.py                  # needs a display (Linux without one: xvfb-run -a)
+```
+
+The tests use a fake llama-server (`fake_server.py`), so no model is needed. If `genome/hg38.2bit` and `genome/hg19.2bit`
+are present, `python seqverdict/make_testdata.py create` first builds test VCF files from the real reference genomes.
+Otherwise, tests that require those files or other large test data are skipped.
+
+## License
+
+SeqVerdict is licensed under the MIT License; see [LICENSE](LICENSE).
+
+The following components are downloaded separately and are not part of this repository: the Carbon-X model (Apache
+License 2.0, HuggingFaceBio), llama.cpp (MIT License), the UCSC reference genomes and ClinVar (NCBI). License texts and
+notes are available in [`seqverdict/licenses/`](seqverdict/licenses/).

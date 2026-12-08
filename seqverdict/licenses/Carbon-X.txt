@@ -1,0 +1,9 @@
+Carbon-X (language model for DNA and text)
+
+Source:    https://huggingface.co/HuggingFaceBio/Carbon-X (weights)
+           https://huggingface.co/HuggingFaceBio/Carbon-X-GGUF (GGUF files in models\, unchanged)
+License:   Apache License 2.0 (text: Apache-2.0.txt in this folder)
+Base:      Qwen3-14B (Qwen, Apache License 2.0)
+Notes:     Carbon-X-GGUF-model-card.md (model card as of 2026-12-02).
+           Not clinically validated. The model can miscount bases and invent the identity of a sequence.
+           SeqVerdict is a research tool, not a diagnostic and not a medical device.

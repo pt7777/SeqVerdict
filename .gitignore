@@ -1,0 +1,21 @@
+# Large downloads and runtime files live next to the source folder (see README: folders)
+/models/
+/genome/
+/llama/
+/sources/
+/out/
+/logs/
+/seqverdict.json
+*.gguf
+*.2bit
+
+# Never commit sample data or results
+*.vcf
+*.vcf.gz
+*.xlsx
+*.jsonl
+
+# Python
+__pycache__/
+*.pyc
+.venv/

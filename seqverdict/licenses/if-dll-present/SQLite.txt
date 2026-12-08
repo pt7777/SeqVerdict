@@ -1,0 +1,4 @@
+SQLite (sqlite3.dll)
+
+The ClinVar index uses SQLite through Python's sqlite3 module. SQLite is in the public domain
+(https://sqlite.org/copyright.html). Unchanged file of the build; ORIGIN.txt names where it lies in the package.
