@@ -176,7 +176,14 @@ Carbon-X alone (ClinVar pre-screening off), llama.cpp b12774, using a graphics c
 
 **ClinVar pre-screening.** Of the 4,621,475 alleles in ClinVar GRCh38 (release 2026-11-29), 458,322 (9.9 %) meet the
 **clear** criteria above and are assigned ClinVar's classification. In a set of 22 somatic hotspot variants, 14 met the
-criteria. The model's hit rate on variants passed on for model classification will be reported separately.
+criteria.
+
+In the 1,000-variant test set, 666 variants met the clear criteria (a higher share than in ClinVar overall, because the
+set was sampled evenly across classes). Of the 134 pathogenic or benign variants passed on to the model, it classified
+113 correctly (84 %): 107 of 128 pathogenic/likely pathogenic (84 %) and 6 of 6 benign/likely benign. Too few benign
+variants remain to estimate specificity. For 79 of the 128 pathogenic variants, the reference label comes from ClinVar's
+somatic oncogenicity field (63 correct, 80 %). A combined hit rate of pre-screening plus model is not reported, because
+ClinVar is both the pre-screening source and the reference label.
 
 **Limitations.** ClinVar is a collection of submissions, not a verified ground truth. The test variants come from ClinVar.
 Carbon-X's complete training dataset (FineDNA) is public and does not list ClinVar as a source, so training on ClinVar is
