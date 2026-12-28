@@ -202,12 +202,19 @@ Non-SNV 85.1 %) and 29.8 % on GenomeQA splice-site questions.
 .venv/bin/python seqverdict/test_clinvar_stage.py
 .venv/bin/python seqverdict/test_devices.py
 .venv/bin/python seqverdict/test_download.py
+.venv/bin/python seqverdict/test_mane.py
 .venv/bin/python seqverdict/smoke_test_gui.py                  # needs a display (Linux without one: xvfb-run -a)
 ```
 
 The tests use a fake llama-server (`fake_server.py`), so no model is needed. If `genome/hg38.2bit` and `genome/hg19.2bit`
 are present, `python seqverdict/make_testdata.py create` first builds test VCF files from the real reference genomes.
 Otherwise, tests that require those files or other large test data are skipped.
+
+`test_mane.py` covers `mane.py`, a standalone module that the program does not use yet. It annotates variants on MANE
+transcripts (consequence, HGVS c. and p. notation) following the rules of Ensembl VEP, and needs two files of
+[MANE release 1.5](https://ftp.ncbi.nlm.nih.gov/refseq/MANE/MANE_human/release_1.5) in `mane/`:
+`MANE.GRCh38.v1.5.ensembl_genomic.gff.gz` and `MANE.GRCh38.v1.5.summary.txt.gz`. Without these files or without
+`genome/hg38.2bit`, the tests run on synthetic data only.
 
 ## License
 

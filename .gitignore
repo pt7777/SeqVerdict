@@ -1,6 +1,7 @@
 # Large downloads and runtime files live next to the source folder (see README: folders)
 /models/
 /genome/
+/mane/
 /llama/
 /sources/
 /out/
