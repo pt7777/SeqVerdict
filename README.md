@@ -94,6 +94,7 @@ SeqVerdict/
   models/              carbon-x-*.gguf
   genome/              hg38.2bit, hg19.2bit
   sources/clinvar/     ClinVar file and index per week (optional)
+  mane/                two MANE files for the gene annotation (optional)
 ```
 
 Linux:
@@ -131,6 +132,28 @@ curl -L -o genome/hg38.2bit https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZ
 
 To use a graphics card, add `--llama-server llama/vulkan/llama-server --gpu`. For all available options, run
 `seqverdict_core.py --help`.
+
+#### Gene annotation and gene list (optional)
+
+`--mane auto` fills the `MANE_…` columns of the Excel file: gene, transcript (Ensembl and RefSeq), consequence, and HGVS
+c. and p. notation on MANE transcripts. This works for GRCh38 only and is not yet available in the graphical interface.
+The program does not download the MANE data itself. It needs two files (11.5 MB in total) of
+[MANE release 1.5](https://ftp.ncbi.nlm.nih.gov/refseq/MANE/MANE_human/release_1.5) in `mane/`:
+
+```sh
+mkdir -p mane
+curl -L -o mane/MANE.GRCh38.v1.5.ensembl_genomic.gff.gz https://ftp.ncbi.nlm.nih.gov/refseq/MANE/MANE_human/release_1.5/MANE.GRCh38.v1.5.ensembl_genomic.gff.gz
+curl -L -o mane/MANE.GRCh38.v1.5.summary.txt.gz https://ftp.ncbi.nlm.nih.gov/refseq/MANE/MANE_human/release_1.5/MANE.GRCh38.v1.5.summary.txt.gz
+.venv/bin/python seqverdict/seqverdict_core.py sample.vcf.gz --llama-server llama/cpu/llama-server \
+    --model-file models/carbon-x-q5_k_m.gguf --clinvar auto --mane auto --gene-list genes.txt
+```
+
+`--gene-list` is optional and names a text file with one gene symbol per line. The column `Gene_List` then shows
+`in scope` for variants in an exon of a listed gene, with each exon widened by 50 bases on both sides (`--gene-pad N`
+changes this). Variants elsewhere are `in scope (known position)` if ClinVar links them to a listed gene with a (likely)
+pathogenic or a comparable somatic classification, otherwise `outside`. The `Run` sheet states the exact rule.
+
+These columns are for display only. They change neither the ClinVar pre-screening nor the model's verdict.
 
 ## Speed
 
@@ -203,6 +226,7 @@ Non-SNV 85.1 %) and 29.8 % on GenomeQA splice-site questions.
 .venv/bin/python seqverdict/test_devices.py
 .venv/bin/python seqverdict/test_download.py
 .venv/bin/python seqverdict/test_mane.py
+.venv/bin/python seqverdict/test_mane_stage.py
 .venv/bin/python seqverdict/smoke_test_gui.py                  # needs a display (Linux without one: xvfb-run -a)
 ```
 
@@ -210,16 +234,14 @@ The tests use a fake llama-server (`fake_server.py`), so no model is needed. If 
 are present, `python seqverdict/make_testdata.py create` first builds test VCF files from the real reference genomes.
 Otherwise, tests that require those files or other large test data are skipped.
 
-`test_mane.py` covers `mane.py`, a standalone module that the program does not use yet. It annotates variants on MANE
-transcripts (consequence, HGVS c. and p. notation) following the rules of Ensembl VEP, and needs two files of
-[MANE release 1.5](https://ftp.ncbi.nlm.nih.gov/refseq/MANE/MANE_human/release_1.5) in `mane/`:
-`MANE.GRCh38.v1.5.ensembl_genomic.gff.gz` and `MANE.GRCh38.v1.5.summary.txt.gz`. Without these files or without
-`genome/hg38.2bit`, the tests run on synthetic data only.
+`test_mane.py` covers `mane.py`, which annotates variants on MANE transcripts (consequence, HGVS c. and p. notation)
+following the rules of Ensembl VEP. `test_mane_stage.py` covers the Excel columns and the gene list built on it. Without
+the two MANE files in `mane/` or without `genome/hg38.2bit`, both run on synthetic data only.
 
 ## License
 
 SeqVerdict is licensed under the MIT License; see [LICENSE](LICENSE).
 
 The following components are downloaded separately and are not part of this repository: the Carbon-X model (Apache
-License 2.0, HuggingFaceBio), llama.cpp (MIT License), the UCSC reference genomes and ClinVar (NCBI). License texts and
-notes are available in [`seqverdict/licenses/`](seqverdict/licenses/).
+License 2.0, HuggingFaceBio), llama.cpp (MIT License), the UCSC reference genomes, ClinVar (NCBI) and MANE (NCBI and
+EMBL-EBI). License texts and notes are available in [`seqverdict/licenses/`](seqverdict/licenses/).

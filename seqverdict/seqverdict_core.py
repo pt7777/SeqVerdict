@@ -92,7 +92,9 @@ MAX_TOKENS = {"verdict": 8, "reasoning": 400, "free": 600}
 VCF_COLUMNS = ["CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO"]
 NEW_COLUMNS = ["ALT_Allele", "Class", "Decided_by", "Verdict", "P_pathogenic", "Reasoning", "ClinVar_Status",
                 "ClinVar_Germline", "ClinVar_Stars", "ClinVar_ONC", "ClinVar_ONC_Stars", "ClinVar_SCI",
-                "ClinVar_SCI_Stars", "ClinVar_ID", "ClinVar_Gene", "Normalized_Variant", "VAF", "Depth",
+                "ClinVar_SCI_Stars", "ClinVar_ID", "ClinVar_Gene", "Normalized_Variant", "MANE_Status",
+                "MANE_Gene", "MANE_Transcript", "MANE_RefSeq", "MANE_Consequence", "MANE_HGVS_c",
+                "MANE_HGVS_p", "Gene_List", "VAF", "Depth",
                 "REF_Check", "Note", "Genome", "Window_bp", "Strand", "Model", "Quantization", "Device",
                 "llama_cpp_Build", "Seconds"]
 # Note if an allele was decided by ClinVar alone (no model request)
@@ -822,6 +824,9 @@ class Settings:
     name_suffix: str = ""               # model file without .gguf, e.g. "carbon-x-q8_0" (GUI always, CLI with --model-file)
     clinvar: str = ""                    # path to the ClinVar index, empty = without pre-stage
     clinvar_decides: bool = True     # skip the model for ClinVar-unambiguous alleles (control run never)
+    mane: str = ""                       # path to the MANE folder, empty = without the MANE columns
+    gene_list: str = ""                # path to the gene list file, empty = without the Gene_List column
+    gene_pad: int = 50                   # bases each exon of a listed gene is widened by
 
 
 def output_base(e: Settings) -> Path:
@@ -856,6 +861,22 @@ def _clinvar_index_for(runner):
         raise CoreError(f"ClinVar index cannot be opened: {ex}") from None
 
 
+def _mane_stage_for(runner, v=None):
+    """Open the MANE stage (database, genome, gene list) of this run for one pass; None if
+    no MANE folder is set. Each pass (pre-check, run, Excel) opens and closes its own stage;
+    the gene list is validated here (CoreError), the pre-check does not annotate."""
+    if not runner.e.mane:
+        if runner.e.gene_list:
+            raise CoreError("gene list without MANE data: --mane is not set")
+        return None
+    import mane_stage
+    try:
+        return mane_stage.open_stage(runner.e.mane, runner.folder, v["assembly"] if v else None,
+                                     gene_list=runner.e.gene_list, gene_pad=runner.e.gene_pad)
+    except mane_stage.ManeStageError as ex:
+        raise CoreError(str(ex)) from None
+
+
 class Run:
     def __init__(self, e: Settings, client: Client | None = None, progress_cb=None, cancel_event=None, report=print):
         if e.prompt not in PROMPTS:
@@ -877,6 +898,7 @@ class Run:
         self.build_fallback = ""          # build text if /props gives none
         self.new_key = None      # GUI: set() per click on Start, collects over the fallback graphics card -> CPU
         self.index = None               # ClinVar index, opened in precheck_result() (clinvar_stage.ClinVarIndex)
+        self.mane = None                # MANE stage, opened in precheck_result() (mane_stage.Stage)
         self.excel_count = {}        # 0.5.7 (B1): from write_excel(): ClinVar-unambiguous without/with earlier verdict
 
     def _clinvar_skip(self, cv: dict) -> bool:
@@ -908,7 +930,9 @@ class Run:
              "not_scorable": {},
              "ref": {REF_OK: 0, REF_DIFFERENT: 0, REF_UNCHECKED: 0}, "max_fields": len(header.columns_list),
              "columns_list": header.columns_list, "meta": header.meta, "warnings": [],
-             "clinvar": {"file_path": "", "version": "", "status": {}, "classes": {}, "skipped": 0}}
+             "clinvar": {"file_path": "", "version": "", "status": {}, "classes": {}, "skipped": 0},
+             "mane": {"folder": "", "gff_sha": "", "list_name": "", "list_sha": "", "symbols": 0,
+                      "found": 0, "not_found": [], "status": {}, "gene_list": {}}}
         cv_module = None
         if e.clinvar:
             import clinvar_stage as cv_module       # only inside the function (no circle import, rule 11)
@@ -924,6 +948,26 @@ class Run:
         if cv_module is None:
             import clinvar_stage as cv_module       # also without index: status and normalization per allele
         try:
+            self.mane = mane = _mane_stage_for(self, v)
+            if mane is not None:
+                v["mane"]["folder"] = mane.mane_dir.name
+                v["mane"]["gff_sha"] = mane.gff_sha[:12]
+                if mane.symbols:
+                    v["mane"]["list_name"] = Path(e.gene_list).name
+                    v["mane"]["list_sha"] = mane.list_sha
+                    v["mane"]["symbols"] = len(mane.symbols)
+                    v["mane"]["found"] = len(mane.found)
+                    v["mane"]["not_found"] = list(mane.not_found)
+                    if mane.not_found:
+                        v["warnings"].append("Gene list, not in MANE: " + ", ".join(mane.not_found))
+            if mane is not None and assembly == "hg19":
+                # with a gene list the region was not checked either (it never is on hg19)
+                if mane.symbols:
+                    v["warnings"].append("MANE data are for GRCh38; this VCF is hg19, so no variant was "
+                                          "looked up in MANE and the gene list region was not checked")
+                else:
+                    v["warnings"].append("MANE data are for GRCh38; this VCF is hg19, so no variant was "
+                                          "looked up in MANE")
             with TwoBit(fpath) as zb:
                 for no, fields, h in records(e.vcf):
                     v["lines"] += 1
@@ -956,6 +1000,9 @@ class Run:
             if self.index is not None:
                 self.index.close()
                 self.index = None
+            if self.mane is not None:
+                self.mane.close()
+                self.mane = None
         checked_n = v["ref"][REF_OK] + v["ref"][REF_DIFFERENT]
         if checked_n and v["ref"][REF_DIFFERENT]:
             share = v["ref"][REF_DIFFERENT] / checked_n
@@ -1219,15 +1266,16 @@ def write_excel(runner: Run, results: dict, new_key=None) -> Path:
     widths = {"INFO": 40, "Reasoning": 60, "Note": 45, "REF": 14, "ALT": 14, "ALT_Allele": 14, "Class": 18,
                "Decided_by": 12, "ClinVar_Status": 34, "ClinVar_Germline": 28, "ClinVar_Stars": 8,
                "ClinVar_ONC": 22, "ClinVar_ONC_Stars": 8, "ClinVar_SCI": 20, "ClinVar_SCI_Stars": 8,
-               "ClinVar_ID": 12, "ClinVar_Gene": 14, "Normalized_Variant": 24, "VAF": 9, "Depth": 9}
+               "ClinVar_ID": 12, "ClinVar_Gene": 14, "Normalized_Variant": 24, "MANE_Status": 34,
+               "MANE_Gene": 14, "MANE_Transcript": 22, "MANE_RefSeq": 16, "MANE_Consequence": 40,
+               "MANE_HGVS_c": 22, "MANE_HGVS_p": 22, "Gene_List": 20, "VAF": 9, "Depth": 9}
     sheets, ws, lines_in_sheet = [], None, 0
     cnt = {}
     skipped_lines = 0
     earlier_lines = 0                            # 0.5.7 (B1): ClinVar-unambiguous, model verdict from an earlier run
     import clinvar_stage                        # inside the function (rule 11)
     import variant_notation
-    index = _clinvar_index_for(runner)
-    cv_meta = dict(index.meta) if index is not None else {}
+    import mane_stage
 
     def new_sheet():
         nonlocal ws, lines_in_sheet
@@ -1245,14 +1293,25 @@ def write_excel(runner: Run, results: dict, new_key=None) -> Path:
         ws.append(header)
         lines_in_sheet = 1
 
-    new_sheet()
     control_text = {"swap": "swap (Ref/Alt swapped)", "shuffle": f"shuffle (flanks shuffled, seed {e.seed})"}
+    m = v["mane"]
+    m["status"], m["gene_list"] = {}, {}         # counted anew: the GUI can write the file again after one pre-check
+    index = mane = None                          # the finally closes what is open when opening the other one fails
     try:
+        index = _clinvar_index_for(runner)
+        mane = _mane_stage_for(runner, v)
+        cv_meta = dict(index.meta) if index is not None else {}
+        new_sheet()
         with TwoBit(runner.folder / f"{v['assembly']}.2bit") as zb:
             for no, fields, h in records(e.vcf):
                 for a in split_parts(no, fields, h):
                     prepare(a, zb, v["assembly"])
                     cv = clinvar_stage.for_allele(index, a, zb, v["assembly"])
+                    ms = mane_stage.for_allele(mane, a, zb, v["assembly"], cv)
+                    if ms["status"]:
+                        m["status"][ms["status"]] = m["status"].get(ms["status"], 0) + 1
+                    if ms["gene_list"]:
+                        m["gene_list"][ms["gene_list"]] = m["gene_list"].get(ms["gene_list"], 0) + 1
                     vaf, depth, h_vt = variant_notation.vaf_depth(a.fields, a.index)
                     skipped = runner._clinvar_skip(cv)
                     for w in (runner.window if a.scorable else [None]):
@@ -1312,6 +1371,14 @@ def write_excel(runner: Run, results: dict, new_key=None) -> Path:
                                _cell(ws, cv["variation_id"], notes, "ClinVar_ID", ""),
                                _cell(ws, cv["gene"], notes, "ClinVar_Gene", ""),
                                _cell(ws, cv["normalized"] or None, notes, "Normalized_Variant", ""),
+                               _cell(ws, ms["status"], notes, "MANE_Status", ""),
+                               _cell(ws, ms["gene"], notes, "MANE_Gene", ""),
+                               _cell(ws, ms["transcript"], notes, "MANE_Transcript", ""),
+                               _cell(ws, ms["refseq"], notes, "MANE_RefSeq", ""),
+                               _cell(ws, ms["consequence"], notes, "MANE_Consequence", ""),
+                               _cell(ws, ms["hgvsc"], notes, "MANE_HGVS_c", ""),
+                               _cell(ws, ms["hgvsp"], notes, "MANE_HGVS_p", ""),
+                               _cell(ws, ms["gene_list"], notes, "Gene_List", ""),
                                vaf, depth,
                                a.ref_check, None, v["assembly"], w_, strand, *origin, secs]
                         fresh[new_col.index("Note")] = _cell(ws, "; ".join(dict.fromkeys(x for x in notes if x)),
@@ -1333,6 +1400,8 @@ def write_excel(runner: Run, results: dict, new_key=None) -> Path:
     finally:
         if index is not None:
             index.close()
+        if mane is not None:
+            mane.close()
     runner.excel_count = {"clinvar_without_model": skipped_lines, "clinvar_earlier": earlier_lines}   # 0.5.7
     info = wb.create_sheet("Run")
     c = v["clinvar"]
@@ -1347,6 +1416,35 @@ def write_excel(runner: Run, results: dict, new_key=None) -> Path:
                   f"{cv_meta.get('assembly', '')}: {'yes' if cv_meta.get('normalized') == 'yes' else 'no'}; "
                   f"{cv_meta.get('variants', '')} variants") if cv_meta else ""
     sample = v["columns_list"][9] if len(v["columns_list"]) > 9 else "(none)"
+    if not e.mane:
+        mane_value = "not used (no MANE data)"
+    elif v["assembly"] == "hg19":
+        mane_value = "not used (genome hg19; MANE data are GRCh38)"
+    else:
+        mane_value = f"{m['folder']}, MANE v1.5 GRCh38, sha256 {m['gff_sha']}"
+    if not e.gene_list:
+        gene_list_value = "not used"
+    else:
+        gene_list_value = (f"{m['list_name']}, sha256 {m['list_sha']}, {m['symbols']} symbols, "
+                           f"{m['found']} in MANE")
+    # the MANE block stands directly after the ClinVar rows ("ClinVar license" is their
+    # last row), so it does not interrupt them
+    mane_rows = [
+        ("MANE", mane_value),
+        ("MANE transcripts shown", "per allele the MANE transcripts within 5000 bp of the variant, without "
+                                    "upstream/downstream entries unless nothing else remains, MANE Select "
+                                    "first, then sorted by gene and transcript; joined with \"; \", empty "
+                                    "values as \"-\""),
+        *[(f"MANE status: {s}", n) for s, n in sorted(m["status"].items())],
+        ("Gene list", gene_list_value),
+        *([("Gene list not found", ", ".join(m["not_found"]))] if m["not_found"] else []),
+        ("Gene list scope", f"Gene_List = in scope when any base of the normalized allele lies in an exon of a "
+                            f"listed gene, widened by {e.gene_pad} bp on each side; in scope (known position) "
+                            f"when ClinVar assigns a pathogenic/Likely pathogenic germline classification, an "
+                            f"Oncogenic/Likely oncogenic ONC value or an SCI value from Tier I or II to a listed "
+                            f"gene of the allele; otherwise outside"),
+        *[(f"Gene list: {s}", n) for s, n in sorted(m["gene_list"].items())],
+    ]
     lines = [
         ("Program", f"{PROGRAM} {VERSION}"),
         ("Purpose", f"{PURPOSE[0].upper()}{PURPOSE[1:]}. No diagnostics, not a medical device."),
@@ -1378,6 +1476,7 @@ def write_excel(runner: Run, results: dict, new_key=None) -> Path:
                          "display only, not used for any decision"),
         ("Normalized_Variant", "chromosome-position-REF-ALT, shortest left-aligned form (as in ClinVar and gnomAD)"),
         ("ClinVar license", cv_meta.get("license_info", "")),
+        *mane_rows,
         ("Model", details.get("model_file", "")), ("Quantization", details.get("quant", "")),
         ("Device", origin_text(results, "device", new_key)),
         ("llama.cpp build", origin_text(results, "build", new_key)),
@@ -1453,9 +1552,17 @@ def main(argv=None) -> int:
                     help="ClinVar index (path to clinvar.sqlite or auto = newest under <program>/sources)")
     ap.add_argument("--clinvar-display-only", action="store_true",
                     help="show ClinVar only (columns), the model still rates every variant")
+    ap.add_argument("--mane", default="", metavar="PATH",
+                    help="MANE folder (path to the GFF/summary or auto = <program>/mane)")
+    ap.add_argument("--gene-list", default="", metavar="FILE",
+                    help="gene list file: one symbol per line (empty lines and # comments allowed)")
+    ap.add_argument("--gene-pad", type=int, default=50, metavar="N",
+                    help="bases each exon of a listed gene is widened by (default 50, ≥ 0)")
     a = ap.parse_args(argv)
     if a.window < 1:
         ap.error("--window must be ≥ 1")
+    if a.gene_pad < 0:
+        ap.error("--gene-pad must be ≥ 0")
 
     def show(d):
         p = "" if d["p"] is None else f" P={d['p']:.3f}"
@@ -1473,6 +1580,20 @@ def main(argv=None) -> int:
         else:
             clinvar_path = str(found)
 
+    mane_path = a.mane
+    if mane_path == "auto":
+        import mane_stage                     # only inside the function (rule 11)
+        found_mane = mane_stage.auto_mane_dir()
+        if not found_mane:
+            if a.gene_list:
+                print(f"ERROR: gene list without MANE data: --mane auto found no MANE data in "
+                      f"{program_folder() / 'mane'}", flush=True)
+                return 1
+            print(f"No MANE data found in {program_folder() / 'mane'}; running without MANE", flush=True)
+            mane_path = ""
+        else:
+            mane_path = found_mane
+
     server = None
     try:
         e = Settings(vcf=a.vcf, assembly=a.assembly, genome_folder=a.genome_folder, window=a.window,
@@ -1481,7 +1602,8 @@ def main(argv=None) -> int:
                           seed=a.seed, output_folder=a.output_folder, anyway=a.anyway, fresh=a.fresh,
                           device=a.device or (("GPU" if a.gpu else "CPU") if a.llama_server else "unknown"),
                           name_suffix=model_stem(a.model_file), clinvar=clinvar_path,
-                          clinvar_decides=not a.clinvar_display_only)
+                          clinvar_decides=not a.clinvar_display_only, mane=mane_path,
+                          gene_list=a.gene_list, gene_pad=a.gene_pad)
         runner = Run(e, progress_cb=show)
         v = runner.precheck_result()
         print(f"Genome {v['assembly']} ({v['genome_reason']}); {v['lines']} lines, {v['allele']} alleles, "
@@ -1493,6 +1615,18 @@ def main(argv=None) -> int:
                   + f"; DNA model skipped for {c['skipped']} of {v['allele']} alleles", flush=True)
         else:
             print("ClinVar: not used (no ClinVar data)", flush=True)
+        m = v["mane"]
+        if e.mane and v["assembly"] != "hg19":
+            if m["symbols"]:
+                not_found_text = (f" (not found: {', '.join(m['not_found'])})" if m["not_found"] else "")
+                print(f"MANE v1.5 from {m['folder']}; gene list {m['list_name']}: "
+                      f"{m['symbols']} symbols, {m['found']} in MANE{not_found_text}", flush=True)
+            else:
+                print(f"MANE v1.5 from {m['folder']}", flush=True)
+        elif e.mane:
+            print("MANE: not used (genome hg19; MANE data are GRCh38)", flush=True)
+        else:
+            print("MANE: not used (no MANE data)", flush=True)
         if a.check_only:
             for w_ in v["warnings"]:
                 print("WARNING:", w_)
