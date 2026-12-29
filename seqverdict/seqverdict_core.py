@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """SeqVerdict, core (S1; S2: interfaces for the GUI; S3: request text,
-name suffix, --gpu; 0.4.0: everything the lab sees in English; 0.5.0: name SeqVerdict, columns Verdict/
+name suffix, --gpu; 0.4.0: all visible texts in English; 0.5.0: name SeqVerdict, columns Verdict/
 P_pathogenic/Reasoning without model names, file name always <VCF>.<model file without .gguf>; 0.5.4: default window
 ±2000 instead of ±500 (window measurement series); 0.5.6: cheap pre-stage via
 a local ClinVar index (clinvar_stage.py): unambiguous variants get the class from ClinVar and

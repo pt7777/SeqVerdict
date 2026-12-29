@@ -8,6 +8,7 @@ Call: python test_download.py -v
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import os
 import shutil
@@ -23,6 +24,7 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import mane_stage as MS                  # noqa: E402
 import seqverdict_download as L          # noqa: E402
 
 
@@ -357,6 +359,123 @@ class TestAdopt(unittest.TestCase):
         self.assertEqual((u.target_path, u.kind, u.entry.algo), (genome / "hg38.2bit", "linked", "md5"))
 
 
+class TestMane(unittest.TestCase):
+    """0.5.10: the two MANE files belong together: one state, one download, "Use a file…" takes the neighbour along."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="seqverdict-mane-"))
+        self.folder = self.tmp / "SeqVerdict" / "mane"
+        self.dl = self.tmp / "Downloads"
+        self.dl.mkdir()
+        self.payload = [b"\x1f\x8b" + gguf(n, seed_value=n) for n in (150_000, 50_000)]
+        self.names = [MS.GFF_NAME, MS.SUMMARY_NAME]
+        self.srv = TestServer({f"/{n}": d for n, d in zip(self.names, self.payload)})
+        self.entries = tuple(dataclasses.replace(e, bytes=len(d), checksum=hashlib.sha256(d).hexdigest(),
+                                                 url=f"{self.srv.url}/{e.file_path}")
+                             for e, d in zip(L.catalog("mane"), self.payload))
+        self.total = sum(len(d) for d in self.payload)
+        self.p = mock.patch.object(L, "CATALOG", self.entries)
+        self.p.start()
+
+    def tearDown(self):
+        self.p.stop()
+        self.srv.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def state(self):
+        return L.set_state(self.folder, self.entries)
+
+    def fetched(self):
+        return [p.lstrip("/") for p, _ in self.srv.requests]
+
+    def test_state_of_both_files(self):
+        self.assertEqual(self.state(), ("missing", 0))
+        self.folder.mkdir(parents=True)
+        (self.folder / self.names[1]).write_bytes(self.payload[1])
+        self.assertEqual(self.state(), ("part", len(self.payload[1])))          # one of two = not usable yet
+        (self.folder / (self.names[0] + ".part")).write_bytes(self.payload[0][:1000])
+        self.assertEqual(self.state(), ("part", len(self.payload[1]) + 1000))
+        (self.folder / (self.names[0] + ".part")).unlink()
+        (self.folder / self.names[0]).write_bytes(self.payload[0])
+        self.assertEqual(self.state(), ("present", self.total))
+        (self.folder / self.names[0]).write_bytes(b"\x1f\x8b older release")
+        self.assertEqual(self.state()[0], "other")
+
+    def test_download_both_progress_over_the_sum(self):
+        reported = []
+        paths = L.download_set(self.entries, self.folder, lambda *a: reported.append(a), pause=0)
+        self.assertEqual(paths, [self.folder / n for n in self.names])
+        self.assertEqual([p.read_bytes() for p in paths], self.payload)
+        self.assertEqual(self.state(), ("present", self.total))
+        done = [n for phase, n, total in reported if phase == "download_entry"]
+        self.assertEqual({total for phase, n, total in reported}, {self.total})
+        self.assertEqual((done, done[-1]), (sorted(done), self.total))
+        self.assertIn(len(self.payload[0]), done)                              # end of the first file
+        L.download_set(self.entries, self.folder, pause=0)
+        self.assertEqual(self.fetched(), self.names)                           # there already: nothing fetched again
+
+    def test_cancel_in_second_file_then_resume(self):
+        cancel_event = threading.Event()
+
+        def report(phase, n, total):
+            if n >= len(self.payload[0]):
+                cancel_event.set()
+        with self.assertRaises(L.Cancelled):
+            L.download_set(self.entries, self.folder, report, cancel_event, pause=0)
+        self.assertEqual(L.app_state(self.folder, self.entries[0])[0], "present")
+        self.assertEqual(self.state()[0], "part")
+        self.srv.requests.clear()
+        L.download_set(self.entries, self.folder, pause=0)
+        self.assertEqual(self.state(), ("present", self.total))
+        self.assertEqual(self.fetched(), self.names[1:])
+
+    def test_wrong_checksum_of_one_file(self):
+        self.srv.files_list["/" + self.names[1]] = self.payload[1][:-1] + b"x"
+        with self.assertRaises(L.DownloadError) as f:
+            L.download_set(self.entries, self.folder, pause=0)
+        self.assertIn(self.names[1], str(f.exception))
+        self.assertEqual(L.app_state(self.folder, self.entries[0])[0], "present")
+        self.assertNotEqual(self.state()[0], "present")
+
+    def test_kind_from_name(self):
+        for name, kind in (("m.GGUF", "model_file"), ("hg38.2bit", "assembly"), (self.names[0], "mane"),
+                           ("MANE.GRCh38.v1.5.summary (1).txt.gz", "mane"), ("mane.grch38.v1.5.summary.txt(1).gz", "mane"),
+                           ("clinvar_20261201.vcf.gz", None), ("MANE.GRCh38.v1.5.summary.txt", None), ("x.gz", None)):
+            self.assertEqual(L.kind_from_name(name), kind, name)
+
+    def test_adopt_takes_the_neighbour_along(self):
+        for n, d in zip(self.names, self.payload):
+            (self.dl / n).write_bytes(d)
+        for chosen in self.names:
+            parts = L.adopt_set(self.dl / chosen, self.folder)
+            self.assertEqual([u.target_path.name for u in parts][0], chosen)
+            self.assertEqual({(u.target_path.name, u.kind) for u in parts}, {(n, "linked") for n in self.names})
+            self.assertEqual(self.state(), ("present", self.total))
+            self.assertEqual([u.kind for u in L.adopt_set(self.dl / chosen, self.folder)], ["present"])
+            for e in self.entries:
+                L.remove(self.folder, e)
+        self.assertEqual(sorted(p.name for p in self.dl.iterdir()), sorted(self.names))     # sources untouched
+
+    def test_adopt_one_file_with_browser_name(self):
+        q = self.dl / "MANE.GRCh38.v1.5.summary.txt (1).gz"
+        q.write_bytes(self.payload[1])
+        (u,) = L.adopt_set(q, self.folder)
+        self.assertEqual((u.target_path, u.kind, u.warning), (self.folder / self.names[1], "linked", ""))
+        self.assertEqual(self.state()[0], "part")
+
+    def test_adopt_wrong_files(self):
+        older = self.dl / "MANE.GRCh38.v1.4.summary.txt.gz"
+        older.write_bytes(b"\x1f\x8b older release")
+        unpacked = self.dl / self.names[1]
+        unpacked.write_bytes(b"#NCBI_GeneID\tEnsembl_Gene\n")                  # unpacked by the browser, old name
+        for q, text in ((older, "is not one of the two files SeqVerdict uses from MANE release 1.5"),
+                        (unpacked, "is not a gzip")):
+            with self.assertRaises(L.DownloadError) as f:
+                L.adopt_set(q, self.folder)
+            self.assertIn(text, str(f.exception))
+            self.assertEqual(self.state(), ("missing", 0))
+
+
 class CertificateCheck(unittest.TestCase):
     """0.5.9: the system checks certificates (truststore); without truststore the stored certificates only."""
 
@@ -381,6 +500,9 @@ class Catalog(unittest.TestCase):
         models = L.catalog("model_file")
         self.assertEqual([(e.key_str, e.recommended) for e in models], [("q5_k_m", True), ("q8_0", False), ("q4_k_m", False)])   # 0.5.4
         self.assertEqual([e.file_path for e in L.catalog("assembly")], ["hg38.2bit", "hg19.2bit"])
+        mane = L.catalog("mane")                                                             # 0.5.10
+        self.assertEqual([e.file_path for e in mane], [MS.GFF_NAME, MS.SUMMARY_NAME])
+        self.assertEqual({(e.folder, e.algo, f"release_{L.MANE_RELEASE}/" in e.url) for e in mane}, {("mane", "sha256", True)})
         for e in L.CATALOG:
             self.assertTrue(e.url.startswith("https://") and e.url.endswith(e.file_path), e.url)
             self.assertEqual(len(e.checksum), 64 if e.algo == "sha256" else 32)

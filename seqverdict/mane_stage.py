@@ -7,13 +7,16 @@ lies in the region of a gene list file. Nothing of this goes into the classifica
 DNA model: the columns are display only, like the ClinVar columns.
 
 Call from seqverdict_core.py (no own command line): the Run opens one Stage for each pass
-(pre-check, run, Excel) via open_stage().
+(pre-check, run, Excel) via open_stage(). seqverdict_gui.py reads a chosen gene list with
+read_gene_list() and deletes the cache with remove_cache(); the names and checksums of the two
+MANE files for the download are in seqverdict_download.py.
 """
 from __future__ import annotations
 
 import hashlib
 import re
 import sys
+import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -40,6 +43,8 @@ REF_DIFFERENT_STATUS = "not looked up: REF does not match the genome"
 NO_MANE = "not looked up: no MANE data"
 HG19_STATUS = "not looked up: genome hg19 (MANE data are GRCh38)"
 NO_TRANSCRIPT = "no MANE transcript within 5000 bp"
+
+LIST_MAX_BYTES = 1_000_000               # all MANE symbols together have about 140 kB
 
 
 class ManeStageError(seqverdict_core.CoreError):
@@ -73,10 +78,14 @@ def auto_mane_dir() -> str:
 
 def read_gene_list(fpath) -> list:
     """Symbols of the gene list file: one symbol per line, # comments, blank lines ignored,
-    duplicates once. Raises ManeStageError when the file is missing or not readable."""
+    duplicates once. UTF-8, or UTF-16 with a byte order mark ("Unicode Text" of Excel).
+    Raises ManeStageError when the file is missing, not readable or far too large."""
     p = Path(fpath)
     try:
-        text = p.read_text(encoding="utf-8-sig")
+        if p.stat().st_size > LIST_MAX_BYTES:
+            raise ManeStageError(f"gene list is too large (over {LIST_MAX_BYTES // 1000} kB): {p}")
+        raw = p.read_bytes()
+        text = raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
     except FileNotFoundError:
         raise ManeStageError(f"gene list not found: {p}") from None
     except (OSError, UnicodeDecodeError) as ex:
@@ -102,6 +111,23 @@ def _load_db(mane_dir):
         return mane.ManeDB.load(Path(mane_dir), cache_dir=cache)
     except OSError as ex:
         raise ManeStageError(f"MANE data cannot be read: {ex}") from None
+    except (EOFError, zlib.error, ValueError, LookupError) as ex:         # e.g. an interrupted download
+        raise ManeStageError("MANE data cannot be read, a file is incomplete or damaged (delete both files and "
+                             f"download them again): {ex}") from None
+
+
+def remove_cache(mane_dir) -> int:
+    """Deletes what _load_db() keeps in <MANE folder>/cache, and the folder if nothing else is in
+    it; returns the bytes freed. OSError (file in use) goes to the caller."""
+    folder, freed = Path(mane_dir) / "cache", 0
+    for p in [*folder.glob("mane_cache_v*.pkl"), *folder.glob("mane_cache_v*.tmp")]:
+        freed += p.stat().st_size
+        p.unlink()
+    try:
+        folder.rmdir()
+    except OSError:
+        pass                              # not there, or something else in it
+    return freed
 
 
 def _empty_status():

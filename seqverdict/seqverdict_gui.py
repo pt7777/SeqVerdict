@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SeqVerdict: interface for laboratory scientists (S2; S3: devices,
+"""SeqVerdict: graphical interface for scientists (S2; S3: devices,
 device test, model choice; 0.4.0: interface in English, button "Advanced settings…", device name from the server log;
 0.5.0: name SeqVerdict, logo (logo/), settings file seqverdict.json, Excel name always with the model file;
 0.5.2: button "Download…" for models and genomes, "Use a file…", the package comes without models).
@@ -46,6 +46,12 @@ file…" also takes a ClinVar .vcf.gz; "Delete" removes all ClinVar versions). T
 pre-check (status, clear/skipped). "Advanced settings…": switch "Skip the DNA model when ClinVar is clear"
 (seqverdict.json "clinvar_decides", on by default). ClinVar is optional: without an index
 everything runs as in 0.5.5.
+MANE and gene list (0.5.10; mane_stage.py): row "MANE 1.5 (NCBI), GRCh38" in the download window (two files in
+<program directory>/mane/, SHA-256 checked; "Use a file…" also takes them; "Delete" removes them with their cache).
+With both files the MANE columns of the Excel file are filled. Row "Genes (MANE)" with the button "Gene list…": a text
+file with one gene symbol per line for the column Gene_List. The list stays until it is changed, removed or the
+program is closed: it is deliberately not remembered, because a list left over from another panel would be worse
+than an empty column. Display only: neither ClinVar nor the DNA model is affected.
 """
 from __future__ import annotations
 
@@ -70,6 +76,7 @@ import seqverdict_core as K
 import seqverdict_download as L
 import seqverdict_server as S
 import clinvar_stage as C
+import mane_stage as M
 
 L.CLIENT = f'{K.PROGRAM}/{K.VERSION}'
 
@@ -94,7 +101,7 @@ CLOSE = ('Close the program?',
               'computes only the rest.',
               (('Keep running', False), ('Cancel and close', True)))
 INFO_LINES = (('assembly', 'Genome'), ('variants', 'Variants'), ('ref', 'REF check'), ('clinvar', 'ClinVar'),
-               ('device', 'Device'),
+               ('mane', 'Genes (MANE)'), ('device', 'Device'),
                ('model_file', 'Model'), ('timestamp', 'Estimated time'), ('output', 'Excel file'),
                ('progress', 'Saved progress'), ('warning', 'Warning'))
 CHECKBOX_PX = 13          # checkboxes and radio buttons at 100 % (clam default 10 px, does not grow with scaling)
@@ -404,7 +411,7 @@ class DownloadDialog(Dialog):
     """"Download…" (0.5.2): catalogue (models, genomes) with the status of each file, download (resumable), "Use a
     file…", from 0.5.3 "Delete" per row (file, download remainder), from 0.5.6 the ClinVar row (Download/Update, "Resume",
     "Build" = index from the already loaded file, "Delete" = all versions; "Use a file…" takes a
-    ClinVar .vcf.gz). The work runs in its own thread, messages come via a queue (after(), Tk only in the
+    ClinVar .vcf.gz), from 0.5.10 the MANE row (two files, one row). The work runs in its own thread, messages come via a queue (after(), Tk only in the
     main thread). While something runs, the buttons are locked; closing asks."""
 
     def __init__(self, app):
@@ -421,10 +428,10 @@ class DownloadDialog(Dialog):
         self._phase = None
         self._clinvar_t0, self._clinvar_loaded, self._clinvar_from = 0.0, 0, 0     # 0.5.7 (B4)
         self.lines = {}
-        width_px = app.px(600)
+        width_px = app.px(760)          # 0.5.10: wider texts instead of a higher window (one more row)
         i = self.content_value
         ttk.Label(i, text='Only this window connects to the internet: models come from Hugging Face '
-                          '(HuggingFaceBio/Carbon-X-GGUF), genomes from UCSC, ClinVar from NCBI. VCF files and '
+                          '(HuggingFaceBio/Carbon-X-GGUF), genomes from UCSC, ClinVar and MANE from NCBI. VCF files and '
                           'results never leave this PC.', style='Pale.TLabel', wraplength=width_px, justify='left').pack(anchor='w', fill='x')
         for text in app.drive_notes():
             ttk.Label(i, text=text, style='Warn.TLabel', wraplength=width_px, justify='left').pack(
@@ -433,28 +440,14 @@ class DownloadDialog(Dialog):
         tab.pack(fill='x', pady=(4, 0))
         tab.columnconfigure(0, weight=1)
         line = 0
-        for kind, title_text in (('model_file', 'Models'), ('assembly', 'Reference genomes (part of the package)')):
+        for kind, title_text in (('model_file', 'Models'), ('assembly', 'Reference genomes')):
             ttk.Label(tab, text=title_text, style='Bold.TLabel').grid(row=line, column=0, columnspan=5, sticky='w',
                                                                   pady=(12, 2))
             line += 1
             for e in L.catalog(kind):
-                ttk.Label(tab, text=e.title_text + ('  (recommended)' if e.recommended else '')).grid(
-                    row=line, column=0, sticky='w')
-                ttk.Label(tab, text=size_text(e.bytes), style='Pale.TLabel').grid(row=line, column=1,
-                                                                                      sticky='e', padx=(12, 0))
-                state_info = ttk.Label(tab, text='', width=22)
-                state_info.grid(row=line, column=2, sticky='w', padx=(16, 0))
-                button = ttk.Button(tab, text='Download', width=10, command=lambda e=e: self.download_entry(e))
-                button.grid(row=line, column=3, sticky='e', padx=(8, 0))
-                delete_button = ttk.Button(tab, text='Delete', width=8, command=lambda e=e: self.remove(e))
-                delete_button.grid(row=line, column=4, sticky='e', padx=(6, 0))
-                line += 1
-                ttk.Label(tab, text=e.note, style='Pale.TLabel').grid(row=line, column=0, columnspan=3,
-                                                                          sticky='w', pady=(0, 4))
-                line += 1
-                self.lines[e.key_str] = (e, state_info, button, delete_button)
+                line = self._file_row(tab, line, e.key_str, (e,))
         # 0.5.6: ClinVar (not a catalogue entry: NCBI only knows name and size, the index is built afterwards)
-        ttk.Label(tab, text='Variant database (optional)', style='Bold.TLabel').grid(
+        ttk.Label(tab, text='Databases (optional)', style='Bold.TLabel').grid(
             row=line, column=0, columnspan=5, sticky='w', pady=(12, 2))
         line += 1
         ttk.Label(tab, text='ClinVar (NCBI), GRCh38').grid(row=line, column=0, sticky='w')
@@ -467,9 +460,10 @@ class DownloadDialog(Dialog):
         delete_button = ttk.Button(tab, text='Delete', width=8, command=self.clinvar_delete)
         delete_button.grid(row=line, column=4, sticky='e', padx=(6, 0))
         line += 1
-        ttk.Label(tab, text='Weekly file from NCBI, about 200 MB; "Update" fetches a newer week. Then a search index '
-                            'is built once (1–2 min, about 300 MB).', style='Pale.TLabel', wraplength=width_px,
-                  justify='left').grid(row=line, column=0, columnspan=3, sticky='w', pady=(0, 4))
+        ttk.Label(tab, text='Weekly file from NCBI; "Update" fetches a newer week. A search index is built once '
+                            '(1–2 min, about 300 MB).', style='Pale.TLabel', wraplength=width_px,
+                  justify='left').grid(row=line, column=0, columnspan=5, sticky='w', pady=(0, 4))
+        line = self._file_row(tab, line + 1, 'mane', tuple(L.catalog('mane')))          # 0.5.10
         self.clinvar_line = (state_info, button, delete_button)
         self._clinvar_what = 'download_entry'
         self._clinvar_action = ('download_entry', None)      # what the ClinVar button does: load | build (with the path of the .vcf.gz)
@@ -477,9 +471,9 @@ class DownloadDialog(Dialog):
         d.pack(fill='x', pady=(14, 0))
         self.file_button = ttk.Button(d, text='Use a file…', command=self.choose_file)
         self.file_button.pack(side='left', anchor='n')
-        ttk.Label(d, text='A model (.gguf), genome (.2bit) or ClinVar file (clinvar_….vcf.gz) you already have: '
-                          'downloaded in the web browser, on a USB stick or a network drive. It is linked or copied '
-                          'into the program folder and checked.', style='Pale.TLabel', wraplength=width_px - app.px(130), justify='left').pack(
+        ttk.Label(d, text='A model (.gguf), genome (.2bit), ClinVar or MANE file (.gz) from the web browser, a USB '
+                          'stick or a network drive: it is linked or copied into the program folder and checked.',
+                  style='Pale.TLabel', wraplength=width_px - app.px(130), justify='left').pack(
             side='left', fill='x', expand=True, padx=(10, 0))
         self.bar = ttk.Progressbar(i, mode='determinate', maximum=1, value=0)
         self.bar.pack(fill='x', pady=(16, 0))
@@ -490,18 +484,38 @@ class DownloadDialog(Dialog):
         self.show_state()
         self.after(100, self._fetch)
 
+    def _file_row(self, tab, line, key_str, files) -> int:
+        """Row of a catalogue file, or of files that belong together (MANE): title, size, state, "Download", "Delete",
+        below it the note. Returns the next free line of the table."""
+        e = files[0]
+        ttk.Label(tab, text=e.title_text + ('  (recommended)' if e.recommended else '')).grid(
+            row=line, column=0, sticky='w')
+        ttk.Label(tab, text=size_text(sum(x.bytes for x in files)), style='Pale.TLabel').grid(
+            row=line, column=1, sticky='e', padx=(12, 0))
+        state_info = ttk.Label(tab, text='', width=22)
+        state_info.grid(row=line, column=2, sticky='w', padx=(16, 0))
+        button = ttk.Button(tab, text='Download', width=10, command=lambda: self.download_entry(files))
+        button.grid(row=line, column=3, sticky='e', padx=(8, 0))
+        delete_button = ttk.Button(tab, text='Delete', width=8, command=lambda: self.remove(files))
+        delete_button.grid(row=line, column=4, sticky='e', padx=(6, 0))
+        ttk.Label(tab, text=e.note, style='Pale.TLabel').grid(row=line + 1, column=0, columnspan=5, sticky='w',
+                                                              pady=(0, 4))
+        self.lines[key_str] = (files, state_info, button, delete_button)
+        return line + 2
+
     # ------------------------------------------------------------ Display
     def busy(self) -> bool:
         return self.thread is not None and self.thread.is_alive()
 
     def show_state(self) -> None:
         idle = not self.busy()
-        for e, state_info, button, delete_button in self.lines.values():
-            z, n = L.app_state(self.app.folder_for(e.kind), e)
+        for files, state_info, button, delete_button in self.lines.values():
+            z, n = L.set_state(self.app.folder_for(files[0].kind), files)
+            total = sum(e.bytes for e in files)
             if z == 'present':
                 text, style_name, button_text, switched_on = 'installed', 'Good.TLabel', 'Download', False
             elif z == 'part':
-                text, style_name, button_text, switched_on = f'{min(99, n * 100 // e.bytes)} % downloaded', 'Warn.TLabel', 'Resume', \
+                text, style_name, button_text, switched_on = f'{min(99, n * 100 // total)} % downloaded', 'Warn.TLabel', 'Resume', \
                     True
             elif z == 'other':
                 text, style_name, button_text, switched_on = 'other file (size differs)', 'Warn.TLabel', 'Download', False
@@ -608,13 +622,17 @@ class DownloadDialog(Dialog):
         self.thread.start()
         self.show_state()
 
-    def download_entry(self, e) -> None:
+    def download_entry(self, files) -> None:
+        """Download/Resume of a row: the files that are not there yet."""
         if self.busy():
             return
-        folder = self.app.folder_for(e.kind)
+        folder, e = self.app.folder_for(files[0].kind), files[0]
+        files = [x for x in files if L.app_state(folder, x)[0] != 'present']
         self.message(f'{e.title_text}: connecting to {e.url.split("/")[2]} …')
-        self.app.log_sink(f'Download started: {e.file_path} from {e.url}')
-        self._start_run('download_entry', e.title_text, lambda report, cancel_event: ('download_entry', e, L.download_entry(e, folder, report, cancel_event)))
+        for x in files:
+            self.app.log_sink(f'Download started: {x.file_path} from {x.url}')
+        self._start_run('download_entry', e.title_text, lambda report, cancel_event: (
+            'download_entry', files, L.download_set(files, folder, report, cancel_event)))
 
     def choose_file(self, fpath=None) -> None:
         if self.busy():
@@ -622,9 +640,10 @@ class DownloadDialog(Dialog):
         if fpath is None:
             start = Path.home() / 'Downloads'
             fpath = filedialog.askopenfilename(
-                parent=self, title='Choose a model (.gguf), genome (.2bit) or ClinVar (.vcf.gz) file',
+                parent=self, title='Choose a model (.gguf), genome (.2bit), ClinVar (.vcf.gz) or MANE (MANE….gz) file',
                 initialdir=str(start) if start.is_dir() else None,
-                filetypes=[('Model, genome or ClinVar', '*.gguf *.2bit *.vcf.gz'), ('All files', '*')])
+                filetypes=[('Model, genome, ClinVar or MANE', '*.gguf *.2bit *.vcf.gz *.gff.gz *.txt.gz'),
+                           ('All files', '*')])
         if not fpath:
             return
         name = Path(fpath).name
@@ -632,44 +651,57 @@ class DownloadDialog(Dialog):
             return self._clinvar_start(f'{name}: checking …', f'ClinVar file chosen: {fpath}',
                                          lambda sources, assembly, report, cancel_event: C.adopt_file(
                                              fpath, sources, assembly, report, cancel_event), what='file_path')
-        folder = {'model_file': self.app.folder_for('model_file'), 'assembly': self.app.folder_for('assembly')}
         self.message(f'{name}: …')
+        if L.kind_from_name(name) == 'mane':         # 0.5.10: the second file comes along if it lies next to it
+            target_folder = self.app.folder_for('mane')
+            return self._start_run('file_path', name, lambda report, cancel_event: ('mane', fpath, L.adopt_set(
+                fpath, target_folder, report, cancel_event)))
+        folder = {'model_file': self.app.folder_for('model_file'), 'assembly': self.app.folder_for('assembly')}
         self._start_run('file_path', name, lambda report, cancel_event: ('file_path', fpath, L.adopt(
             fpath, progress_cb=report, cancel_event=cancel_event, folder=folder)))
 
-    def remove(self, e) -> None:
-        """"Delete": asks, deletes file and download remainder, reports it to the app (model choice, re-check the VCF)."""
+    def remove(self, files) -> None:
+        """"Delete" of a row: asks, deletes file(s) and download remainder, for MANE also the cache, reports it to the
+        app (model choice, gene list, re-check the VCF)."""
         if self.busy():
             return
+        e = files[0]
         folder = self.app.folder_for(e.kind)
-        z, n = L.app_state(folder, e)
+        z, n = L.set_state(folder, files)
         if z == 'missing':
             return self.show_state()
         target_path = Path(folder) / e.file_path
+        names = ' and '.join(x.file_path for x in files)
+        it, is_ = ('it', 'is') if len(files) == 1 else ('them', 'are')
         link = z != 'part' and L.linked(target_path)
         if z == 'part':
             title_text = f'Delete the downloaded part of {e.title_text}?'
             text = f'{size_text(n)} downloaded so far. A new download starts from the beginning.'
         else:
             title_text = f'Delete {e.title_text}?'
-            text = (f'{e.file_path} ({size_text(n)}) is removed from the program folder. '
+            text = (f'{names} ({size_text(n)}) {is_} removed from the program folder. '
                     + ('It is linked to your own copy (Use a file…): that copy stays, no disk space is freed. '
-                       if link else '')
+                       if link and len(files) == 1 else '')
                     + ('Without it, VCF files on ' + e.key_str + ' cannot be checked. ' if e.kind == 'assembly' else '')
-                    + '"Download" or "Use a file…" brings it back.')
+                    + ('Without them, the columns MANE_… and Gene_List of the Excel file stay empty. '
+                       if e.kind == 'mane' else '')
+                    + f'"Download" or "Use a file…" brings {it} back.')
         if not self.app.ask(title_text, text, (('Keep', False), ('Delete', True)), standard=0):
             return
         try:
-            free_space = L.remove(folder, e)
+            free_space = sum(L.remove(folder, x) for x in files) + (M.remove_cache(folder) if e.kind == 'mane' else 0)
         except OSError as x:
-            text = (f'{e.file_path}: could not be deleted ({x.strerror or x}). Close other programs that use it, then '
+            text = (f'{names}: could not be deleted ({x.strerror or x}). Close other programs that use {it}, then '
                     'try again.')
             self.message(text, 'err')
             self.app.log_sink(text)
+            if e.kind == 'mane':
+                self.installed = True               # perhaps one of the two files is gone already
+                self.app.mane_changed()
             return self.show_state()
         self.installed = True
-        what = 'downloaded part' if z == 'part' else ('link' if link else 'file')
-        text = (f'{e.file_path}: {what} deleted from {folder}' + (f' ({size_text(free_space)} freed).' if free_space else '.'))
+        what = 'downloaded part' if z == 'part' else ('link' if link else 'file') + ('s' if len(files) > 1 else '')
+        text = (f'{names}: {what} deleted from {folder}' + (f' ({size_text(free_space)} freed).' if free_space else '.'))
         self.message(text, 'good')
         self.app.deleted(target_path, text)
         self.show_state()
@@ -825,18 +857,18 @@ class DownloadDialog(Dialog):
                 return self.show_state()
             self.installed = True
             if how == 'download_entry':
-                e = a
+                e = a[0]
                 self.message(f'{e.title_text}: downloaded and checked ({e.algo.upper().replace("SHA256", "SHA-256")}).',
                              'good')
-                self.app.installed(res, e, f'downloaded from {e.url} ({size_text(e.bytes)}, {e.algo} checked)')
+                for e, fpath in zip(a, res):
+                    self.app.installed(fpath, e, f'downloaded from {e.url} ({size_text(e.bytes)}, {e.algo} checked)')
+            elif how == 'mane':
+                self._mane_adopted(a, res)
             else:
                 u = res
-                how_text = {'linked': 'linked (same drive, no extra space)', 'copied': 'copied',
-                            'present': 'already in the program folder'}[u.kind]
-                checked = f', {u.entry.algo} checked' if u.entry and u.kind != 'present' else ''
-                self.message(f'{u.target_path.name}: {how_text}{checked}.' + (f'\n{u.warning}' if u.warning else ''),
+                self.message(f'{u.target_path.name}: {self._how(u)}.' + (f'\n{u.warning}' if u.warning else ''),
                              'warn' if u.warning else 'good')
-                self.app.installed(u.target_path, u.entry, f'taken from {a} ({how_text}{checked})', u.warning)
+                self.app.installed(u.target_path, u.entry, f'taken from {a} ({self._how(u)})', u.warning)
         elif kind == 'aborted':
             text = self._cancel_texts()[3]
             self.message(text, 'warn')
@@ -849,6 +881,24 @@ class DownloadDialog(Dialog):
             self.app.program_error(m[1])
         self.kind = None
         self.show_state()
+
+    @staticmethod
+    def _how(u) -> str:
+        """How "Use a file…" took over a file, e.g. 'copied, sha256 checked'."""
+        return {'linked': 'linked (same drive, no extra space)', 'copied': 'copied',
+                'present': 'already in the program folder'}[u.kind] + (
+            f', {u.entry.algo} checked' if u.entry and u.kind != 'present' else '')
+
+    def _mane_adopted(self, source, parts) -> None:
+        """"Use a file…" with a MANE file (0.5.10): what was taken over, and which file is still missing."""
+        for u in parts:
+            self.app.installed(u.target_path, u.entry, f'taken from {Path(source).parent} ({self._how(u)})')
+        folder = self.app.folder_for('mane')
+        missing = [e.file_path for e in L.catalog('mane') if L.app_state(folder, e)[0] != 'present']
+        text = '\n'.join(f'{u.target_path.name}: {self._how(u)}.' for u in parts)
+        if missing:
+            text += f'\nStill missing: {" and ".join(missing)}. "Use a file…" again or "Resume" to download it.'
+        self.message(text, 'warn' if missing else 'good')
 
     def done(self, val) -> None:
         if self.busy():
@@ -941,6 +991,8 @@ class App(tk.Tk):
         self._nr = 0
         self.clinvar = None                   # newest valid ClinVar index (0.5.6) or None
         self.clinvar_meta = {}
+        self.mane = None                      # folder with both MANE files (0.5.10) or None
+        self.gene_list, self.gene_symbols = '', 0     # chosen gene list: path, number of symbols (not remembered)
         self.worker = Worker(self._post.put)
         self.worker.start()
         self._build()
@@ -953,6 +1005,7 @@ class App(tk.Tk):
         if not self.gpu_exe:
             self.gpus = []
         self.clinvar_read()
+        self.mane_read()
         self._show_program_parts()
         self._empty_precheck()
         if self._exe_present():
@@ -986,7 +1039,7 @@ class App(tk.Tk):
 
     def _build(self) -> None:
         width_px = min(self.px(960), self.winfo_screenwidth() - 40)      # 150 % on Full HD: not higher than
-        height_px = min(self.px(780), self.winfo_screenheight() - 80)      # the screen (the table becomes smaller)
+        height_px = min(self.px(820), self.winfo_screenheight() - 80)      # the screen (the table becomes smaller)
         self.geometry(f'{width_px}x{height_px}')
         self.minsize(min(self.px(800), width_px), min(self.px(600), height_px))
         header = ttk.Frame(self, padding=(16, 12, 16, 2))
@@ -1015,9 +1068,14 @@ class App(tk.Tk):
             key_val = ttk.Label(info, text=title_text, style='Pale.TLabel')
             key_val.grid(row=i, column=0, sticky='nw', pady=1)
             val = ttk.Label(info, text='–', justify='left')
-            val.grid(row=i, column=1, sticky='nw', pady=1)
+            val.grid(row=i, column=1, columnspan=2, sticky='nw', pady=1)          # with a button: see _wrap()
             self.values_list[k] = (key_val, val)
         self.output_button = ttk.Button(info, text='Choose folder …', command=self.choose_output)
+        gene = ttk.Frame(info)                                                    # 0.5.10
+        gene.grid(row=[k for k, _ in INFO_LINES].index('mane'), column=2, sticky='ne')
+        self.gene_button = ttk.Button(gene, text='Gene list…', command=self.choose_gene_list)
+        self.gene_button.pack(side='right', padx=(12, 0))
+        self.gene_remove_button = ttk.Button(gene, text='Remove', command=lambda: self.set_gene_list(''))
         info.bind('<Configure>', self._wrap)
 
         opt = ttk.Frame(self, padding=(16, 8, 16, 2))
@@ -1074,9 +1132,14 @@ class App(tk.Tk):
 
         middle = ttk.Frame(self, padding=(16, 8, 16, 0))
         middle.pack(fill='both', expand=True)
-        ttk.Label(middle, text='Results', style='Bold.TLabel').pack(anchor='w')
+        middle.columnconfigure(0, weight=1)
+        # 0.5.10: in a low window the table shrinks to heading + 4 rows first, only then the log (before, only the log);
+        # in a high window the table gets the space
+        middle.rowconfigure(1, weight=1000, minsize=5 * int(ttk.Style(self).lookup('Treeview', 'rowheight')) + 16)
+        middle.rowconfigure(3, weight=1)
+        ttk.Label(middle, text='Results', style='Bold.TLabel').grid(row=0, sticky='w')
         tab = ttk.Frame(middle)
-        tab.pack(fill='both', expand=True, pady=(4, 8))
+        tab.grid(row=1, sticky='nsew', pady=(4, 8))
         b = self.table = ttk.Treeview(tab, columns=('variant', 'verdict', 'p', 'secs'), show='headings',
                                         selectmode='browse', height=6)
         header_font, font_obj = tkfont.nametofont('TkHeadingFont'), tkfont.nametofont('TkDefaultFont')
@@ -1094,9 +1157,9 @@ class App(tk.Tk):
         b.configure(yscrollcommand=sb.set)
         b.pack(side='left', fill='both', expand=True)
         sb.pack(side='right', fill='y')
-        ttk.Label(middle, text='Log', style='Bold.TLabel').pack(anchor='w')
+        ttk.Label(middle, text='Log', style='Bold.TLabel').grid(row=2, sticky='w')
         pr = ttk.Frame(middle)
-        pr.pack(fill='x', pady=(4, 0))
+        pr.grid(row=3, sticky='nsew', pady=(4, 0))
         self.log_field = tk.Text(pr, height=5, wrap='word', background=F['field_name'], foreground=F['text'],
                                       insertbackground=F['text'], relief='flat', highlightthickness=1,
                                       highlightbackground=F['frame'], highlightcolor=F['frame'],
@@ -1108,15 +1171,16 @@ class App(tk.Tk):
         sb2.pack(side='right', fill='y')
 
     def _wrap(self, event=None) -> None:
-        """Line wrap of the values: width of the frame minus key column and button column (buttons that are currently
-        in the grid; winfo_manager() applies immediately, winfo_ismapped() only after drawing)."""
+        """Line wrap of the values: width of the frame minus key column and, in rows with buttons, the button column
+        (buttons that are currently shown; winfo_manager() applies immediately, winfo_ismapped() only after drawing)."""
         total = event.width if event is not None else self.info.winfo_width()
         if total < 50:
             return                          # window not drawn yet: the Configure event follows
-        button = max([k.winfo_reqwidth() + 12 for k in (self.output_button,) if k.winfo_manager()] + [0])
-        width_px = max(200, total - self._key_width - 40 - button)
-        for _, w in self.values_list.values():
-            w.configure(wraplength=width_px)
+        buttons = {'output': (self.output_button,), 'mane': (self.gene_button, self.gene_remove_button)}
+        for key_str, (_, w) in self.values_list.items():
+            used = sum(k.winfo_reqwidth() + 12 for k in buttons.get(key_str, ()) if k.winfo_manager())
+            w.grid_configure(columnspan=1 if used else 2)
+            w.configure(wraplength=max(200, total - self._key_width - 40 - used))
 
     # ------------------------------------------------------------ Display
     def val(self, key_str, text, colour='text') -> None:
@@ -1362,6 +1426,8 @@ class App(tk.Tk):
             return self.program_folder / 'models'
         if kind == 'source':                          # 0.5.6: databases (sources/clinvar/<fileDate>/)
             return self.program_folder / 'sources'
+        if kind == 'mane':                            # 0.5.10: as with --mane auto
+            return self.program_folder / 'mane'
         return Path(self.genome_folder) if self.genome_folder else self.program_folder / 'genome'
 
     def hg38_for_clinvar(self):
@@ -1433,6 +1499,89 @@ class App(tk.Tk):
             text += f'; {way} not looked up (allele not usable or REF mismatch)'
         self.val('clinvar', text)
 
+    # ------------------------------------------------------------ MANE and gene list (0.5.10)
+    def mane_read(self) -> None:
+        """MANE folder, if both files are complete (at start, before each pre-check, after the download window). Without
+        MANE there is no gene list either."""
+        folder = self.folder_for('mane')
+        self.mane = folder if L.set_state(folder, L.catalog('mane'))[0] == 'present' else None
+        if self.mane is None and self.gene_list:
+            self.log_sink('Gene list removed: it needs the MANE data.')
+            self.gene_list, self.gene_symbols = '', 0
+
+    def mane_changed(self) -> None:
+        """After download, "Use a file…" or "Delete": search again, display (VCF checks after_download)."""
+        self.mane_read()
+        if self.v is None:
+            self._show_mane()
+        self._set_state(self.app_state)
+
+    def _show_mane(self) -> None:
+        """Row "Genes (MANE)": are the data there, which gene list; after the pre-check how many of its symbols are in
+        MANE, after the run how many rows of the Excel file are in scope."""
+        if self.gene_list:
+            self.gene_remove_button.pack(side='right', padx=(12, 0))
+        else:
+            self.gene_remove_button.pack_forget()
+        self._wrap()
+        if self.mane is None:
+            return self.val('mane', 'not installed (optional): "Download…" → MANE. It adds genes and HGVS notation to '
+                                    'Excel.', 'pale')
+        v = self.v
+        if v is not None and v['mane']['folder'] and v['assembly'] == 'hg19':
+            return self.val('mane', f'{L.MANE_RELEASE}: not used, this VCF is hg19 (MANE data are GRCh38)', 'pale')
+        if not self.gene_list:
+            return self.val('mane', f'{L.MANE_RELEASE}, no gene list (optional: a text file with one gene symbol per '
+                                    'line)')
+        text = f'{L.MANE_RELEASE} with gene list {Path(self.gene_list).name}: {self.gene_symbols} symbols'
+        if v is not None and v['mane']['symbols']:
+            text += f', {v["mane"]["found"]} in MANE'
+            if v['mane']['gene_list']:
+                text += '; ' + self._scope_text()
+        self.val('mane', text)
+
+    def _scope_text(self) -> str:
+        """Counts of the column Gene_List (from K.write_excel), e.g. '12 in scope, 9 outside'."""
+        return ', '.join(f'{n} {k}' for k, n in sorted(self.v['mane']['gene_list'].items()))
+
+    def choose_gene_list(self) -> None:
+        if self.mane is None or self.app_state in ('check', 'running', 'stops'):
+            return
+        start = self.file_path.get('gene_list_folder')
+        fpath = filedialog.askopenfilename(
+            parent=self, title='Choose a gene list (text file with one gene symbol per line)',
+            initialdir=start if start and os.path.isdir(start) else None,
+            filetypes=[('Text files', '*.txt *.csv'), ('All files', '*')])
+        if fpath:
+            self.set_gene_list(fpath)
+
+    def set_gene_list(self, fpath) -> None:
+        """Gene list for the column Gene_List ('' = none). It is read right away: an unusable file is refused and the
+        list stays as it was. A chosen VCF is then checked again; finished variants stay, only the Excel file is new."""
+        if self.app_state in ('check', 'running', 'stops') or (fpath and self.mane is None):
+            return
+        n = 0
+        if fpath:
+            try:
+                n = len(M.read_gene_list(fpath))
+                if not n:
+                    raise M.ManeStageError(f'gene list contains no gene symbol: {fpath}')
+            except M.ManeStageError as x:
+                self.log_sink(f'Gene list not used: {x}')
+                self.ask('Gene list not used', f'{str(x)[0].upper()}{str(x)[1:]}\n\nA gene list is a text file with one '
+                         'gene symbol per line, e.g. a column copied from Excel into Notepad and saved. Empty lines '
+                         'and comments after # are allowed.', (('OK', True),))
+                return
+            self.file_path.set_value('gene_list_folder', str(Path(fpath).parent))
+        self.gene_list, self.gene_symbols = str(fpath), n
+        self.log_sink(f'Gene list chosen: {fpath} ({n} symbols).' if fpath else 'Gene list removed.')
+        if not self.vcf:
+            return self._show_mane()
+        runner = self.runner
+        self.excel = None                       # written with the previous list
+        self.choose_vcf(self.vcf, assembly=runner.e.assembly if runner else 'auto', anyway=runner.e.anyway if runner else False,
+                         new_file=False)
+
     def drive_notes(self) -> list:
         if L.is_fat(self.program_folder):
             return ['This drive uses FAT32: it cannot hold the models (over 4 GB). Copy the whole SeqVerdict folder '
@@ -1468,17 +1617,21 @@ class App(tk.Tk):
                          new_file=False)
 
     def installed(self, target_path, entry, how, warning='') -> None:
-        """After download or "Use a file…": log, read the models again (the new one is chosen), display."""
+        """After download or "Use a file…": log, read the models again (the new one is chosen) or MANE, display."""
         target_path = Path(target_path)
         self.log_sink(f'{target_path.name}: {how}.' + (f' {warning}' if warning else ''))
         if target_path.suffix.lower() == '.gguf':
             self.reload_models(target_path)
+        elif entry is not None and entry.kind == 'mane':
+            self.mane_changed()
 
     def deleted(self, target_path, text) -> None:
         """After "Delete" (0.5.3): log; if it was a model, read the list again (choose another one if needed)."""
         self.log_sink(text)
         if Path(target_path).suffix.lower() == '.gguf':
             self.reload_models()
+        elif L.kind_from_name(Path(target_path).name) == 'mane':
+            self.mane_changed()
 
     def reload_models(self, fresh=None) -> None:
         names = {m.name: m for m in self.models if m.is_file()}
@@ -1524,6 +1677,7 @@ class App(tk.Tk):
             self.val(k, text)
         self.val('warning', '')
         self._show_clinvar()
+        self._show_mane()
         self.output_button.grid_remove()
 
     def _show_precheck(self) -> None:
@@ -1539,6 +1693,7 @@ class App(tk.Tk):
         self.val('ref', f'{r[K.REF_OK]} match, {r[K.REF_DIFFERENT]} mismatch, {r[K.REF_UNCHECKED]} not checkable',
                   'warn' if r[K.REF_DIFFERENT] else 'text')
         self._show_clinvar()
+        self._show_mane()
         target_path = self.runner.file_path('.xlsx')
         if self.writable:
             self.val('output', str(target_path))
@@ -1607,6 +1762,8 @@ class App(tk.Tk):
         switched_on(self.model_field, not busy)
         switched_on(self.advanced_button, not busy)
         switched_on(self.download_button, not busy)
+        switched_on(self.gene_button, not busy and self.mane is not None)
+        switched_on(self.gene_remove_button, not busy)
         switched_on(self.start_button, z in ('ready', 'done') and self._startable())
         switched_on(self.cancel_button, z == 'running')
         da = bool(self.excel) and Path(self.excel).is_file() and not busy
@@ -1732,13 +1889,15 @@ class App(tk.Tk):
         self.vcf = fpath
         self.vcf_text.set(fpath)
         self.clinvar_read()                         # 0.5.6: always take the currently newest valid index
+        self.mane_read()                            # 0.5.10
         # 0.5.2: genome folder always explicitly (the same one "Download…" loads into), not the default of the core
         # 0.5.4: window explicitly (read at runtime, the smoke test sets it for progress files up to 0.5.3)
         e = K.Settings(vcf=fpath, assembly=assembly, genome_folder=str(self.folder_for('assembly')), anyway=anyway,
                             window=K.WINDOW_DEFAULT, reasoning=self.reasoning.get(), device=self.device or 'CPU',
                             output_folder=self.output_folder, name_suffix=self._name_suffix(),
                             clinvar=str(self.clinvar) if self.clinvar else '',      # 0.5.6
-                            clinvar_decides=self.clinvar_decides())
+                            clinvar_decides=self.clinvar_decides(),
+                            mane=str(self.mane) if self.mane else '', gene_list=self.gene_list)     # 0.5.10
         runner = K.Run(e, report=lambda t: self._post.put(('report', t)))
         self.runner = self.v = self.ps = None
         self._empty_precheck('…')
@@ -1768,6 +1927,9 @@ class App(tk.Tk):
         if c['version'] and v['assembly'] != 'hg19':
             self.log_sink(f'ClinVar {c["version"]}: {c["status"].get("clear", 0)} alleles clear, DNA model skipped '
                            f'for {c["skipped"]}.')
+        m = v['mane']
+        if m['symbols']:
+            self.log_sink(f'Gene list {m["list_name"]}: {m["symbols"]} symbols, {m["found"]} in MANE.')
         for w_ in v['warnings']:
             self.log_sink('Warning: ' + w_)
         self._set_state('ready')
@@ -1789,7 +1951,8 @@ class App(tk.Tk):
         else:
             self.status({'Start': 'Ready. Start assesses every assessable variant with the selected model.',
                          'Resume': 'Ready. Resume assesses the remaining variants.',
-                         'Rewrite Excel': 'Ready. All variants are already assessed.'}
+                         'Rewrite Excel': 'Ready. All variants are already assessed; Rewrite Excel writes the file with '
+                                          'the current ClinVar and MANE data and gene list.'}
                         [self._start_label()])
         if self.autostart:
             if self._startable():
@@ -1915,8 +2078,10 @@ class App(tk.Tk):
         cv = ((f'ClinVar {self.clinvar_meta.get("version", "?")} '
                + ('(clear variants skip the DNA model)' if runner.e.clinvar_decides else '(lookup only)'))
               if runner.e.clinvar else 'without ClinVar')
+        mn = ('without MANE' if not runner.e.mane else f'MANE {L.MANE_RELEASE}'
+              + (f' with gene list {Path(runner.e.gene_list).name}' if runner.e.gene_list else ''))
         self.log_sink(f'Start: {Path(self.vcf).name}, reasoning {"on" if runner.e.reasoning else "off"}, '
-                       f'{device}, {K.model_info(self.model_file)[0]}, {cv}.')
+                       f'{device}, {K.model_info(self.model_file)[0]}, {mn}, {cv}.')
         self._set_state('running')
         self.order(lambda: self._run_job(runner, open_), self._run_ok, self._run_error)
 
@@ -2054,6 +2219,8 @@ class App(tk.Tk):
         self.clock_text.configure(text='Runtime ' + clock_text(duration))
         self.excel = res['excel']
         self.log_sink(f'{text} (reasoning {"on" if reasoning else "off"}).')
+        if self.v['mane']['gene_list']:
+            self.log_sink(f'Gene list {self.v["mane"]["list_name"]}: {self._scope_text()}.')
         excel_only = self._excel_only
         if excel_only and alt:
             self.log_sink(f'Excel file rewritten from the saved progress: {self.excel}')
@@ -2063,6 +2230,7 @@ class App(tk.Tk):
             self.status(f'Done. Excel file: {self.excel}', 'good')
         self.ps = self.runner.progress(self.model_file)
         self._show_program_parts()
+        self._show_mane()
         self._show_progress()
         self._table_from_progress()
         self._set_state('done')

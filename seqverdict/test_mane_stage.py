@@ -281,6 +281,40 @@ class TestManeFolder(StageBase):
         self.assertIsNotNone(stage.db)      # loaded without a cache
 
 
+    def test_damaged_files(self):
+        # an interrupted download or a disk error: a message instead of a crash
+        folder = self.tmp / "mane_damaged"
+        folder.mkdir()
+        good = {name: (self.fx.mane_dir / name).read_bytes() for name in (MS.GFF_NAME, MS.SUMMARY_NAME)}
+        for name, data in good.items():
+            half = len(data) // 2
+            for damaged in (data[:half], data[:half] + bytes([data[half] ^ 0xff]) + data[half + 1:], b"x" * 100):
+                for n, d in good.items():
+                    (folder / n).write_bytes(damaged if n == name else d)
+                with self.assertRaises(MS.ManeStageError) as cm:
+                    MS.open_stage(folder, self.genome_folder, "hg38")
+                self.assertIn("MANE data cannot be read", str(cm.exception))
+
+    def test_remove_cache(self):
+        # "Delete" in the download window (0.5.10): only the own cache files go, foreign files stay
+        folder = self.tmp / "mane_to_delete"
+        folder.mkdir()
+        for name in (MS.GFF_NAME, MS.SUMMARY_NAME):
+            (folder / name).write_bytes((self.fx.mane_dir / name).read_bytes())
+        self.assertEqual(MS.remove_cache(folder), 0)                # no cache yet
+        MS.Stage(folder, self.genome_folder, "hg38").close()
+        size = sum(p.stat().st_size for p in (folder / "cache").iterdir())
+        self.assertGreater(size, 0)
+        foreign = folder / "cache" / "note.txt"
+        foreign.write_text("x")
+        self.assertEqual(MS.remove_cache(folder), size)
+        self.assertEqual([p.name for p in (folder / "cache").iterdir()], ["note.txt"])
+        foreign.unlink()
+        MS.Stage(folder, self.genome_folder, "hg38").close()
+        self.assertGreater(MS.remove_cache(folder), 0)
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), sorted([MS.GFF_NAME, MS.SUMMARY_NAME]))
+
+
 class TestGeneList(StageBase):
     """Gene list parsing and validation: comments, blank lines, duplicates, case-insensitive
     match, BOM, not-found symbols, errors."""
@@ -290,6 +324,21 @@ class TestGeneList(StageBase):
         self.assertEqual(MS.read_gene_list(p), ["TESTP", "testp", "TESTM", "NOTAGENE"])
         p2 = self.gene_list(GENE_LIST_BOM)
         self.assertEqual(MS.read_gene_list(p2), ["TESTP", "TESTM"])     # BOM swallowed
+
+    def test_utf16_from_excel(self):
+        # "Unicode Text" of Excel: UTF-16 with a byte order mark and CRLF (0.5.10)
+        for codec, bom in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")):
+            p = self.tmp / f"{codec}.txt"
+            p.write_bytes(bom + "# comment \u00e4\r\nTESTP\r\nTESTM\r\n".encode(codec))
+            self.assertEqual(MS.read_gene_list(p), ["TESTP", "TESTM"], codec)
+
+    def test_too_large_file_error(self):
+        # a VCF or genome chosen by mistake is refused before it is read
+        p = self.tmp / "large.txt"
+        p.write_bytes(b"TESTP\n" * (MS.LIST_MAX_BYTES // 6 + 1))
+        with self.assertRaises(MS.ManeStageError) as cm:
+            MS.read_gene_list(p)
+        self.assertEqual(str(cm.exception), f"gene list is too large (over 1000 kB): {p}")
 
     def test_stage_symbols(self):
         stage = self.stage(gene_list=self.gene_list(GENE_LIST_TEXT))

@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""SeqVerdict 0.5.2: catalog and download for models and genomes (no interface; 0.5.4: Q5_K_M recommended).
+"""SeqVerdict 0.5.2: catalog and download for models and genomes (no interface; 0.5.4: Q5_K_M recommended;
+0.5.10: the two MANE files).
 
 Used by seqverdict_gui.py (buttons "Download…", "Use a file…") and build_package.py (same checksums, one place).
 - Catalog: Carbon-X Q5_K_M (recommended from 0.5.4), Q8_0 and Q4_K_M from Hugging Face, hg38/hg19 from UCSC. The genomes
   ship in the package; the download is ready in case they leave the package because of their size.
+  MANE release 1.5 (gene annotation, mane_stage.py) from NCBI: two files that belong together, see download_set(),
+  set_state() and adopt_set().
 - download_entry(): urllib with the system proxy (Windows internet settings or environment variables; no PAC files)
   and the system certificates via truststore (0.5.9: Windows checks the chain itself and fetches a missing root
   certificate, as a browser does; UCSC uses a root that a fresh Windows does not have stored yet). Without truststore
@@ -11,12 +14,12 @@ Used by seqverdict_gui.py (buttons "Download…", "Use a file…") and build_pac
   Resuming via <file>.part with Range (Hugging Face and UCSC answer with 206, checked); the checksum
   runs while loading, an existing part is read once beforehand. Connection errors: up to 5 new attempts
   (like curl --retry 5 in build_package.py). Wrong checksum: <file>.bad. Cancel any time, the part stays.
-- adopt(): an already existing file (browser download, stick, network drive) into models\\ or genome\\:
+- adopt(): an already existing file (browser download, stick, network drive) into models\\, genome\\ or mane\\:
   same drive = hard link (immediate, no space), otherwise copied. A catalog file is recognised by its size
   (also "carbon-x-q8_0 (1).gguf" from the browser), checked and stored under the catalog name; a foreign
   .gguf goes with a warning, a foreign .2bit does not (the program needs hg19.2bit/hg38.2bit from UCSC).
 - In advance: free space, FAT32 (no files over 4 GB), note for removable drives (USB stick).
-Text for the lab in English, identifiers in German (as in the rest of the project).
+Texts for the user and identifiers in English (as in the rest of the project).
 """
 from __future__ import annotations
 
@@ -46,12 +49,21 @@ GENOMES = {   # file, bytes, md5 (bigZips/md5sum.txt at UCSC)
     "hg38": ("hg38.2bit", 835393456, "dcc3ea27079aa6dc3f9deccd7275e0f8"),
     "hg19": ("hg19.2bit", 816241703, "bcdbfbe9da62f19bee88b74dabef8cd3"),
 }
+MANE_RELEASE = "1.5"
+URL_MANE = "https://ftp.ncbi.nlm.nih.gov/refseq/MANE/MANE_human/release_" + MANE_RELEASE + "/{file_path}"
+MANE = {      # file (as mane_stage.py expects it), bytes, sha256; md5 checked against md5checksums.txt at NCBI
+    "mane_gff": ("MANE.GRCh38.v1.5.ensembl_genomic.gff.gz", 10349746,
+                 "69089bbc84d1d3c3ce31c2ed3f85b6c3169fb8836d092a082623c59a43fd22ef"),
+    "mane_summary": ("MANE.GRCh38.v1.5.summary.txt.gz", 1115288,
+                     "d10ace2720681a3b2e0eefd9da4f551274a6b4141ac9bfd6a2565dfb6e9ad55c"),
+}
+FOLDERS = {"model_file": "models", "assembly": "genome", "mane": "mane", "source": "sources"}   # in the program folder
 
 
 @dataclass(frozen=True)
 class Entry:
-    key_str: str          # q5_k_m, q8_0, q4_k_m, hg38, hg19
-    kind: str                 # model_file | assembly
+    key_str: str          # q5_k_m, q8_0, q4_k_m, hg38, hg19, mane_gff, mane_summary
+    kind: str                 # model_file | assembly | mane
     file_path: str
     bytes: int
     algo: str                # sha256 | md5
@@ -64,7 +76,7 @@ class Entry:
     @property
     def folder(self) -> str:
         """Subfolder in the program folder."""
-        return "models" if self.kind == "model_file" else "genome"
+        return FOLDERS[self.kind]
 
 
 def _model(k, title_text, note, recommended=False) -> Entry:
@@ -75,6 +87,13 @@ def _model(k, title_text, note, recommended=False) -> Entry:
 def _genome(g, title_text, note) -> Entry:
     file_path, n, checksum = GENOMES[g]
     return Entry(g, "assembly", file_path, n, "md5", checksum, URL_GENOME.format(g=g), title_text, note)
+
+
+def _mane(k) -> Entry:
+    file_path, n, checksum = MANE[k]
+    return Entry(k, "mane", file_path, n, "sha256", checksum, URL_MANE.format(file_path=file_path),
+                 f"MANE {MANE_RELEASE} (NCBI), GRCh38",
+                 "Adds gene, transcript, consequence and HGVS notation to the Excel file; needed for a gene list.")
 
 
 # What the interface offers. 0.5.4: Q5_K_M recommended, Q8_0 and Q4_K_M stay. Basis:
@@ -88,6 +107,8 @@ CATALOG = (
     _model("q4_k_m", "Carbon-X Q4_K_M", "Smallest file; slightly less accurate than Q8_0 in the same tests."),
     _genome("hg38", "Genome hg38 (GRCh38)", "For VCF files on GRCh38 / hg38."),
     _genome("hg19", "Genome hg19 (GRCh37)", "For VCF files on GRCh37 / hg19."),
+    _mane("mane_gff"),                       # 0.5.10: both files are needed, one row in the interface
+    _mane("mane_summary"),
 )
 
 PART = ".part"
@@ -95,13 +116,15 @@ WRONG = ".bad"
 BLOCK = 1 << 20
 FAT_LIMIT = 4 * 1024 ** 3 - 1         # largest file on FAT32
 RESERVE = 200 * 10 ** 6                # this much should stay free after download or copy
-MAGIC = {"model_file": (b"GGUF",), "assembly": (b"\x43\x27\x41\x1a", b"\x1a\x41\x27\x43")}   # .2bit: 0x1A412743 LE/BE
+MAGIC = {"model_file": (b"GGUF",), "assembly": (b"\x43\x27\x41\x1a", b"\x1a\x41\x27\x43"),   # .2bit: 0x1A412743 LE/BE
+         "mane": (b"\x1f\x8b",)}
+FORMAT = {"model_file": "GGUF model", "assembly": ".2bit genome", "mane": "gzip"}
 CLIENT = "SeqVerdict"                  # User-Agent (the GUI appends the version)
 NETWORK_ERROR_CODES = (408, 425, 429, 500, 502, 503, 504)
 
 
 class DownloadError(Exception):
-    """Message the lab understands (English)."""
+    """Message for the user, in plain English."""
 
 
 class Cancelled(Exception):
@@ -128,6 +151,15 @@ def app_state(folder, e: Entry) -> tuple:
     if part.is_file():
         return "part", part.stat().st_size
     return "missing", 0
+
+
+def set_state(folder, entries) -> tuple:
+    """app_state() of files that belong together (MANE: two files), as one state; bytes = sum of what is there.
+    One of two files missing counts as 'part'."""
+    states = [app_state(folder, e) for e in entries]
+    names = {z for z, _ in states}
+    state = names.pop() if len(names) == 1 else "other" if "other" in names else "part"
+    return state, sum(n for _, n in states)
 
 
 def linked(fpath) -> bool:
@@ -405,6 +437,21 @@ def download_entry(e: Entry, folder, progress_cb=None, cancel_event=None, opener
     return target_path
 
 
+def download_set(entries, folder, progress_cb=None, cancel_event=None, **kw) -> list:
+    """download_entry() for files that belong together, one after the other; returns the paths. Files that are already
+    there are not fetched again. The progress of the download runs over the sum of all files."""
+    report, total, before, paths = progress_cb or _none_text, sum(e.bytes for e in entries), 0, []
+    for e in entries:
+        def part(phase, n, of, start=before):
+            if phase == "download_entry":
+                report(phase, start + n, total)
+            else:
+                report(phase, n, of)              # check of an existing part: of this part only
+        paths.append(download_entry(e, folder, part, cancel_event, **kw))
+        before += e.bytes
+    return paths
+
+
 # --------------------------------------------------------------------------------------------- existing file
 @dataclass
 class Adoption:
@@ -420,9 +467,12 @@ def _normal(name: str) -> str:
     return re.sub(r"\s*\(\d+\)$", "", stem).strip() + file_suffix
 
 
-def _kind_from_suffix(name: str):
+def kind_from_name(name: str):
+    """model_file | assembly | mane | None. MANE by the start of the name: browsers put their number in different
+    places ("….summary (1).txt.gz", "….summary.txt(1).gz")."""
     n = name.lower()
-    return "model_file" if n.endswith(".gguf") else "assembly" if n.endswith(".2bit") else None
+    return "model_file" if n.endswith(".gguf") else "assembly" if n.endswith(".2bit") else \
+        "mane" if n.startswith("mane.") and n.endswith(".gz") else None
 
 
 def _same_file(a: Path, b: Path) -> bool:
@@ -454,29 +504,29 @@ def _copy(source: Path, target_path: Path, algo, report, cancel_event):
 
 
 def adopt(source, program_folder=None, progress_cb=None, cancel_event=None, folder=None) -> Adoption:
-    """Bring an existing model (.gguf) or genome file (.2bit) into the program folder (see module header).
-    folder = {'model_file': path, 'assembly': path} instead of program_folder/models or /genome (e.g. --genome-folder)."""
+    """Bring an existing model (.gguf), genome (.2bit) or MANE file into the program folder (see module header).
+    folder = {'model_file': path, 'assembly': path, 'mane': path} instead of the subfolders of program_folder (e.g.
+    --genome-folder)."""
     source = Path(source)
     report = _throttled(progress_cb or _none_text)
     if not source.is_file():
         raise DownloadError(f"File not found: {source}")
-    kind = _kind_from_suffix(source.name)
+    kind = kind_from_name(source.name)
     if kind is None:
-        raise DownloadError("Please choose a model file (.gguf) or a genome file (.2bit).")
+        raise DownloadError("Please choose a model file (.gguf), a genome file (.2bit) or a MANE file (MANE….gz).")
     try:
         with open(source, "rb") as f:
             start_pos = f.read(4)
     except OSError as x:
         raise DownloadError(f"Cannot read {source}: {x}") from None
-    if start_pos not in MAGIC[kind]:
-        raise DownloadError(f"{source.name} is not a {'GGUF model' if kind == 'model_file' else '.2bit genome'} file "
-                         "(damaged, or not fully downloaded).")
+    if not start_pos.startswith(MAGIC[kind]):
+        raise DownloadError(f"{source.name} is not a {FORMAT[kind]} file (damaged, or not fully downloaded).")
     n = source.stat().st_size
     folder_d = folder or {}
-    target_folder = Path(folder_d.get(kind) or Path(program_folder) / ("models" if kind == "model_file" else "genome"))
+    target_folder = Path(folder_d.get(kind) or Path(program_folder) / FOLDERS[kind])
     e = next((k for k in CATALOG if k.kind == kind and k.bytes == n), None)
     if e is None:
-        same_name = next((k for k in CATALOG if k.kind == kind and _normal(source.name) == k.file_path), None)
+        same_name = next((k for k in CATALOG if k.kind == kind and _normal(source.name) == k.file_path.lower()), None)
         if same_name:
             raise DownloadError(f"{source.name} has {size_text(n)}, the catalog file has "
                              f"{size_text(same_name.bytes)}: not fully downloaded, or another version. "
@@ -484,6 +534,9 @@ def adopt(source, program_folder=None, progress_cb=None, cancel_event=None, fold
         if kind == "assembly":
             raise DownloadError(f"{source.name} is not one of the genome files SeqVerdict uses (hg19.2bit or hg38.2bit "
                              "from UCSC).")
+        if kind == "mane":
+            raise DownloadError(f"{source.name} is not one of the two files SeqVerdict uses from MANE release "
+                             f"{MANE_RELEASE}: " + ", ".join(k.file_path for k in catalog("mane")) + ".")
     target_path = target_folder / (e.file_path if e else source.name)
     warning = "" if e else (f"{source.name} is not in the catalog: SeqVerdict is tested only with Carbon-X. The "
                             "prompt and the answer words may not fit this model.")
@@ -529,7 +582,19 @@ def adopt(source, program_folder=None, progress_cb=None, cancel_event=None, fold
     return Adoption(target_path, e, "copied", warning)
 
 
+def adopt_set(source, folder, progress_cb=None, cancel_event=None) -> list:
+    """adopt() for one of the MANE files; the other one comes along if it is still missing in the folder and lies next
+    to the source. Returns one Adoption per file."""
+    kind = kind_from_name(Path(source).name)
+    parts = [adopt(source, None, progress_cb, cancel_event, {kind: folder})]
+    for e in catalog(kind):
+        neighbour = Path(source).with_name(e.file_path)
+        if app_state(folder, e)[0] != "present" and neighbour.is_file():
+            parts.append(adopt(neighbour, None, progress_cb, cancel_event, {kind: folder}))
+    return parts
+
+
 if __name__ == "__main__":       # overview for developers: python seqverdict_download.py [program folder]
     base = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
     for k in CATALOG:
-        print(f"{k.key_str:7} {k.file_path:22} {size_text(k.bytes):>8}  {app_state(base / k.folder, k)}  {k.url}")
+        print(f"{k.key_str:12} {k.file_path:39} {size_text(k.bytes):>8}  {app_state(base / k.folder, k)}  {k.url}")

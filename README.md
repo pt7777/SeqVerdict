@@ -9,9 +9,11 @@ and both GRCh38 (hg38) and hg19.
 
 - All processing takes place on your computer (using the CPU or a graphics card via [llama.cpp](https://github.com/ggml-org/llama.cpp)).
   Your VCF files and results never leave the machine. Internet access is only needed to download files:
-  the model from Hugging Face, reference genomes from UCSC, and ClinVar data from NCBI.
+  the model from Hugging Face, reference genomes from UCSC, and ClinVar and MANE data from NCBI.
 - Optional ClinVar pre-screening: variants with a clear ClinVar classification are assigned that classification from a local
   copy of ClinVar and bypass the model. All other variants are sent to the model.
+- Optional gene annotation: gene, transcript, consequence and HGVS notation on MANE transcripts, and a gene list that marks
+  the variants in scope.
 - A prebuilt Windows application is available. You can also run SeqVerdict from source on Windows or Linux, either with
   the graphical interface or from the command line.
 
@@ -69,8 +71,10 @@ reasoning text may describe the variant incorrectly.
    - Carbon-X **Q5_K_M** (11.1 GB, recommended), Q8_0 (15.8 GB, for graphics cards with more memory) or Q4_K_M (9.6 GB)
    - reference genomes hg38 and hg19 from UCSC (about 0.8 GB each)
    - optional ClinVar data for GRCh38 from NCBI (about 200 MB; the search index requires about 300 MB of additional space)
+   - optional MANE data for GRCh38 from NCBI (11.5 MB, from version 0.5.10) for the
+     [gene annotation and the gene list](#gene-annotation-and-gene-list-optional)
 
-   Every file is verified (SHA-256 for models, MD5 for genomes and ClinVar). Downloads can be resumed. To set up the
+   Every file is verified (SHA-256 for models and MANE, MD5 for genomes and ClinVar). Downloads can be resumed. To set up the
    application without an internet connection, download the files in a browser and select them using "Use a file…".
 3. Select a VCF file and click Start. The first time you use a graphics card, a brief device test (1–5 min) selects the
    faster option: the graphics card via Vulkan or the CPU.
@@ -114,7 +118,7 @@ Windows (PowerShell): create the environment with `py -m venv .venv`, then insta
 `llama\cpu\` and `llama-b12774-bin-win-vulkan-x64.zip` into `llama\vulkan\`. Start the program with
 `.venv\Scripts\python seqverdict\seqverdict_gui.py`.
 
-The graphical interface downloads the model, reference genomes and ClinVar data as described above.
+The graphical interface downloads the model, reference genomes, ClinVar and MANE data as described above.
 
 ### Command-line use (without the GUI)
 
@@ -133,12 +137,25 @@ curl -L -o genome/hg38.2bit https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZ
 To use a graphics card, add `--llama-server llama/vulkan/llama-server --gpu`. For all available options, run
 `seqverdict_core.py --help`.
 
-#### Gene annotation and gene list (optional)
+## Gene annotation and gene list (optional)
 
-`--mane auto` fills the `MANE_…` columns of the Excel file: gene, transcript (Ensembl and RefSeq), consequence, and HGVS
-c. and p. notation on MANE transcripts. This works for GRCh38 only and is not yet available in the graphical interface.
-The program does not download the MANE data itself. It needs two files (11.5 MB in total) of
-[MANE release 1.5](https://ftp.ncbi.nlm.nih.gov/refseq/MANE/MANE_human/release_1.5) in `mane/`:
+With the MANE data, the `MANE_…` columns of the Excel file show the gene, transcript (Ensembl and RefSeq), consequence, and
+HGVS c. and p. notation on MANE transcripts. This works for GRCh38 only. The data are two files (11.5 MB in total) of
+[MANE release 1.5](https://ftp.ncbi.nlm.nih.gov/refseq/MANE/MANE_human/release_1.5) in `mane/`.
+
+A gene list is a text file with one gene symbol per line. The column `Gene_List` then shows `in scope` for variants in an
+exon of a listed gene, with each exon widened by 50 bases on both sides. Variants elsewhere are
+`in scope (known position)` if ClinVar links them to a listed gene with a (likely) pathogenic or a comparable somatic
+classification, otherwise `outside`. The `Run` sheet states the exact rule. No variant is left out of the Excel file.
+
+These columns are for display only. They change neither the ClinVar pre-screening nor the model's verdict.
+
+**Graphical interface** (from version 0.5.10): "Download…" → "MANE 1.5 (NCBI), GRCh38" fetches both files. "Gene list…" in
+the main window selects the gene list. For a VCF file that is already assessed, "Rewrite Excel" then writes the new columns
+without running the model again.
+
+**Command line:** `--mane auto` uses the files in `mane/`; `--gene-list` names the gene list and `--gene-pad N` changes the
+50 bases. Without the graphical interface, download the two files first:
 
 ```sh
 mkdir -p mane
@@ -147,13 +164,6 @@ curl -L -o mane/MANE.GRCh38.v1.5.summary.txt.gz https://ftp.ncbi.nlm.nih.gov/ref
 .venv/bin/python seqverdict/seqverdict_core.py sample.vcf.gz --llama-server llama/cpu/llama-server \
     --model-file models/carbon-x-q5_k_m.gguf --clinvar auto --mane auto --gene-list genes.txt
 ```
-
-`--gene-list` is optional and names a text file with one gene symbol per line. The column `Gene_List` then shows
-`in scope` for variants in an exon of a listed gene, with each exon widened by 50 bases on both sides (`--gene-pad N`
-changes this). Variants elsewhere are `in scope (known position)` if ClinVar links them to a listed gene with a (likely)
-pathogenic or a comparable somatic classification, otherwise `outside`. The `Run` sheet states the exact rule.
-
-These columns are for display only. They change neither the ClinVar pre-screening nor the model's verdict.
 
 ## Speed
 

@@ -22,11 +22,15 @@ directory (program_folder), so the real ClinVar under sources/ never comes along
 0.5.7 (part_clinvar, B1/B3): ClinVar decisions are in the result list ("<class> (ClinVar)", P and seconds empty);
 switch off → Resume → on → "Rewrite Excel": the done line and the "Run" sheet name the verdicts from the earlier
 run, nothing "no DNA model".
+0.5.10 (part_mane): MANE in the download window (two files from the test webserver in one row, "Resume" with one of
+them missing, "Use a file…", "Delete" with the cache), row "Genes (MANE)" with "Gene list…" and "Remove": unusable
+file refused, list without a known gene, hg19, Excel columns after "Rewrite Excel" without a new model request.
 
 Start: xvfb-run -a python smoke_test_gui.py
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import os
 import re
@@ -495,6 +499,7 @@ def main():
         part_s3(tmp, genome)
         part_download(tmp)
         part_clinvar(tmp, genome)
+        part_mane(tmp)
         print(f'GUI smoke test OK. Screenshots: {len(photos)}')
         for p in photos:
             print('  ' + str(p))
@@ -531,7 +536,8 @@ def part_download(tmp):
     files_list = {'carbon-x-q8_0.gguf': b'GGUF' + bytes(rnd.getrandbits(8) for _ in range(4_000_000)),
                'carbon-x-q4_k_m.gguf': b'GGUF' + bytes(rnd.getrandbits(8) for _ in range(1_500_000)),
                'carbon-x-q5_k_m.gguf': b'GGUF' + bytes(rnd.getrandbits(8) for _ in range(1_000_000)),
-               'hg38.2bit': (raw_b / 'hg38.2bit').read_bytes(), 'hg19.2bit': (raw_b / 'hg19.2bit').read_bytes()}
+               'hg38.2bit': (raw_b / 'hg38.2bit').read_bytes(), 'hg19.2bit': (raw_b / 'hg19.2bit').read_bytes(),
+               **{e.file_path: b'\x1f\x8b' + bytes(1000) for e in L.catalog('mane')}}          # see part_mane
     srv = TestServer({f'/cdn/{n}': d for n, d in files_list.items()})
     srv.redirect = {f'/resolve/{n}': f'/cdn/{n}' for n in files_list}
     catalog = tuple(L.Entry(e.key_str, e.kind, e.file_path, len(files_list[e.file_path]), e.algo,
@@ -563,7 +569,7 @@ def part_download(tmp):
         app.update()
         state_info = {k: z[1].cget('text') for k, z in dlg.lines.items()}
         assert state_info == {'q5_k_m': 'not installed', 'q8_0': 'not installed', 'q4_k_m': 'not installed',
-                         'hg38': 'not installed', 'hg19': 'not installed'}, state_info
+                         'hg38': 'not installed', 'hg19': 'not installed', 'mane': 'not installed'}, state_info
         assert [e.key_str for e in L.catalog('model_file') if e.recommended] == ['q5_k_m']      # 0.5.4
         assert dlg.stop_button.instate(['disabled']) and dlg.file_button.instate(['!disabled'])
         photo(dlg, 'download-1-list')
@@ -772,7 +778,7 @@ def part_clinvar(tmp, genome):
         assert (state_info.cget('text'), str(button.cget('text')), dlg.clinvar_size.cget('text')) == \
             ('not installed', 'Download', 'about 200 MB'), state_info.cget('text')
         assert delete_button.instate(['disabled']) and button.instate(['!disabled'])
-        assert any('ClinVar from NCBI' in str(w.cget('text')) for w in dlg.content_value.winfo_children()
+        assert any('ClinVar and MANE from NCBI' in str(w.cget('text')) for w in dlg.content_value.winfo_children()
                    if isinstance(w, G.ttk.Label))
         button.invoke()
         wait_s(app, lambda: not dlg.busy() and state_info.cget('text').startswith('installed'), 'ClinVar loaded',
@@ -950,6 +956,217 @@ def part_clinvar(tmp, genome):
         p.stop()
         srv.shutdown()
         srv.server_close()
+        app._destroy()
+
+
+def part_mane(tmp):
+    """0.5.10: MANE and gene list. Mini genome and mini MANE from test_mane.ManeFixture (7 genes TESTP … TESTE on chr1),
+    served by the test webserver under the real file names."""
+    from unittest import mock
+    import mane_stage as M
+    import seqverdict_download as L
+    from test_core import b, other
+    from test_download import TestServer
+    from test_mane import ManeFixture
+    base = tmp / 'mane-data'
+    fx = ManeFixture(base)
+    genome = base / 'genome'
+    genome.mkdir()
+    write_2bit(genome / 'hg38.2bit', {'chr1': ''.join(fx.seq)})
+    write_2bit(genome / 'hg19.2bit', GEN19)
+    files_list = {n: (fx.mane_dir / n).read_bytes() for n in (M.GFF_NAME, M.SUMMARY_NAME)}
+    srv = TestServer({f'/{n}': d for n, d in files_list.items()})
+    catalog = tuple(dataclasses.replace(e, bytes=len(files_list[e.file_path]), url=f'{srv.url}/{e.file_path}',
+                                        checksum=hashlib.sha256(files_list[e.file_path]).hexdigest())
+                    if e.kind == 'mane' else e for e in L.CATALOG)
+    p = mock.patch.object(L, 'CATALOG', catalog)
+    p.start()
+
+    def vcf_lines(seq, positions):
+        return [f'chr1\t{pos}\t.\t{b(seq, pos)}\t{other(b(seq, pos))}\t50\tPASS\tDP=10\tGT\t0/1' for pos in positions]
+    vcf = write_vcf(base / 'genes.vcf', HEADER38, vcf_lines(fx.seq, (700, 2500, 9400)))    # TESTP, TESTM, no exon
+    vcf19 = write_vcf(base / 'genes19.vcf', HEADER38.replace('GRCh38', 'GRCh37'), vcf_lines(GEN19['chr1'], (700, 1000)))
+    panel = base / 'panel \xc4.txt'
+    panel.write_text('# panel\nTESTP\ntestm\nNOTAGENE\n', encoding='utf-16')           # "Unicode Text" of Excel
+    prog = tmp / 'mane-prog'
+    (prog / 'models').mkdir(parents=True)
+    model_file = prog / 'models' / 'carbon-x-q8_0.gguf'
+    model_file.write_bytes(b'fake')
+    mane = prog / 'mane'
+    app = G.App(llama_exe=FAKE, model_file=model_file, genome_folder=genome, program_folder=prog,
+                settings=prog / 'seqverdict.json', log_folder=prog / 'logs')
+    tk_error = []
+    app.report_callback_exception = lambda record, w, tb: tk_error.append(w)
+    questions, answers = [], []
+    app.ask = lambda title_text, text, buttons, standard=0: (questions.append((title_text, text)), answers.pop(0))[1]
+    app.report_excel_rewrite = lambda fpath, alt: None
+    os.environ['FAKE_LOAD_TIME'] = '0'
+
+    def wait_check(text, state='ready'):
+        wait_s(app, lambda: app.app_state != 'check', text, 20)
+        assert app.app_state == state, (text, app.app_state, app.status_text.cget('text'))
+
+    def run(text):
+        """Start or "Rewrite Excel"; returns the rows of the sheet "Variants" and the sheet "Run"."""
+        app.start_button.invoke()
+        wait_s(app, lambda: app.app_state == 'done', text, 60)
+        return excel_rows(app.excel), run_sheet(app.excel)
+
+    def log():
+        return (prog / 'logs' / 'program.log').read_text(encoding='utf-8')
+
+    def open_dialog():
+        dlg = app._download_dlg = app.download_dialog()
+        dlg.display()
+        app.update()
+        return dlg, *dlg.lines['mane'][1:]
+
+    def close(dlg):
+        dlg.buttons['Close'].invoke()
+        app._download_dlg = None
+        app.after_download(dlg)
+
+    def choose(fpath):
+        with mock.patch.object(G.filedialog, 'askopenfilename', lambda **kw: str(fpath)):
+            app.gene_button.invoke()
+    try:
+        step('0.5.10: without MANE: row "not installed (optional)", no gene list possible, columns empty')
+        assert val(app, 'mane').startswith('not installed (optional): "Download…" → MANE. '), val(app, 'mane')
+        assert app.gene_button.instate(['disabled']) and not app.gene_remove_button.winfo_manager()
+        app.choose_vcf(vcf)
+        wait_check('pre-check without MANE')
+        assert (app.runner.e.mane, app.runner.e.gene_list) == ('', '')
+        z, r = run('run without MANE')
+        assert {x['MANE_Status'] for x in z} == {'not looked up: no MANE data'} and len(z) == 3, z
+        assert (r['MANE'], r['Gene list']) == ('not used (no MANE data)', 'not used'), r
+        assert ', without MANE, without ClinVar.' in log(), log()[-600:]
+
+        step('0.5.10: download window: both MANE files with one click, each checked')
+        n_start = len(starts)
+        dlg, state_info, button, delete_button = open_dialog()
+        assert (state_info.cget('text'), str(button.cget('text'))) == ('not installed', 'Download')
+        assert button.instate(['!disabled']) and delete_button.instate(['disabled'])
+        button.invoke()
+        wait_s(app, lambda: not dlg.busy() and state_info.cget('text') == 'installed', 'MANE loaded', 20)
+        assert dlg.text.cget('text') == 'MANE 1.5 (NCBI), GRCh38: downloaded and checked (SHA-256).', dlg.text.cget('text')
+        assert {n: (mane / n).read_bytes() for n in files_list} == files_list and app.mane == mane
+        assert button.instate(['disabled']) and delete_button.instate(['!disabled'])
+        for name in files_list:
+            assert f'Download started: {name} from {srv.url}/{name}' in log() and f'{name}: downloaded from' in log()
+        photo(dlg, 'mane-1-installed')
+
+        step('0.5.10: one file missing: "Resume" fetches only that one')
+        (mane / M.SUMMARY_NAME).unlink()
+        dlg.show_state()
+        assert state_info.cget('text').endswith('% downloaded') and str(button.cget('text')) == 'Resume'
+        srv.requests.clear()
+        button.invoke()
+        wait_s(app, lambda: not dlg.busy() and state_info.cget('text') == 'installed', 'second file loaded', 20)
+        assert [x for x, _ in srv.requests] == [f'/{M.SUMMARY_NAME}'], srv.requests
+
+        step('0.5.10: window closed → pre-check again; "Rewrite Excel" fills the MANE columns without the model')
+        close(dlg)
+        wait_check('pre-check with MANE')
+        assert app.runner.e.mane == str(mane) and app.v['mane']['folder'] == 'mane', app.v['mane']
+        assert val(app, 'mane') == '1.5, no gene list (optional: a text file with one gene symbol per line)', val(app, 'mane')
+        assert app.start_button.cget('text') == 'Rewrite Excel' and app.excel_button.instate(['disabled'])
+        z, r = run('Excel with MANE')
+        assert len(starts) == n_start, 'no llama-server needed'
+        assert [(x['MANE_Status'], x['Gene_List']) for x in z] == [('annotated', None)] * 3, z
+        assert (z[0]['MANE_Gene'], z[1]['MANE_Gene']) == ('TESTP', 'TESTM') and z[0]['MANE_HGVS_c'], z
+        assert r['MANE'].startswith('mane, MANE v1.5 GRCh38, sha256 ') and r['Gene list'] == 'not used', r
+
+        step('0.5.10: gene list (UTF-16 as from Excel): pre-check, column Gene_List, counts in row and log')
+        choose(panel)
+        wait_check('pre-check with gene list')
+        assert val(app, 'mane') == f'1.5 with gene list {panel.name}: 3 symbols, 2 in MANE', val(app, 'mane')
+        assert 'Gene list, not in MANE: NOTAGENE' in val(app, 'warning'), val(app, 'warning')
+        assert app.gene_remove_button.winfo_manager() and app.excel_button.instate(['disabled'])
+        assert 'the current ClinVar and MANE data and gene list' in app.status_text.cget('text')
+        z, r = run('Excel with gene list')
+        assert [x['Gene_List'] for x in z] == ['in scope', 'in scope', 'outside'], z
+        assert r['Gene list'].startswith(f'{panel.name}, sha256 '), r
+        assert r['Gene list'].endswith(', 3 symbols, 2 in MANE'), r
+        assert (r['Gene list: in scope'], r['Gene list: outside'], r['Gene list not found']) == (2, 1, 'NOTAGENE'), r
+        assert len(starts) == n_start, 'no llama-server needed'
+        assert val(app, 'mane').endswith('3 symbols, 2 in MANE; 2 in scope, 1 outside'), val(app, 'mane')
+        for line in (f'Gene list chosen: {panel} (3 symbols).', f'Gene list {panel.name}: 3 symbols, 2 in MANE.',
+                     f', MANE 1.5 with gene list {panel.name}, without ClinVar.',
+                     f'Gene list {panel.name}: 2 in scope, 1 outside.'):
+            assert line in log(), (line, log()[-1500:])
+        photo(app, 'mane-2-gene-list')
+
+        step('0.5.10: unusable files are refused, the list stays: Excel file, only comments, far too large')
+        for name, payload, cause in (('panel.xlsx', b'PK\x03\x04\xff\xfe', 'cannot be read'),
+                                     ('empty.txt', b'# no gene\n', 'contains no gene symbol'),
+                                     ('large.txt', b'TESTP\n' * 200_000, 'is too large')):
+            (base / name).write_bytes(payload)
+            answers.append(True)
+            choose(base / name)
+            assert questions[-1][0] == 'Gene list not used' and cause in questions[-1][1], questions[-1]
+            assert 'A gene list is a text file with one gene symbol per line' in questions[-1][1], questions[-1]
+            assert app.gene_list == str(panel) and app.app_state == 'done', (app.gene_list, app.app_state)
+        choose('')                                       # file dialog cancelled
+        assert app.gene_list == str(panel) and app.app_state == 'done'
+
+        step('0.5.10: list without a known gene: pre-check says so, no start; "Remove" → works again')
+        foreign = base / 'foreign.txt'
+        foreign.write_text('NOTAGENE\nNOTAGENE2\n', encoding='utf-8')
+        choose(foreign)
+        wait_check('pre-check with unknown genes', 'err')
+        assert app.status_text.cget('text') == ('Pre-check: no symbol of the gene list was found in MANE: NOTAGENE, '
+                                                'NOTAGENE2'), app.status_text.cget('text')
+        assert app.start_button.instate(['disabled']) and app.gene_remove_button.instate(['!disabled'])
+        app.gene_remove_button.invoke()
+        wait_check('pre-check without gene list')
+        assert app.gene_list == '' and not app.gene_remove_button.winfo_manager() and app.runner.e.gene_list == ''
+        assert app.start_button.instate(['!disabled'])
+
+        step('0.5.10: hg19: MANE not used, said in the row and as a warning; the list stays chosen')
+        choose(panel)
+        wait_check('pre-check with gene list again')
+        app.choose_vcf(vcf19)
+        wait_check('pre-check hg19')
+        assert val(app, 'mane') == '1.5: not used, this VCF is hg19 (MANE data are GRCh38)', val(app, 'mane')
+        assert 'the gene list region was not checked' in val(app, 'warning'), val(app, 'warning')
+        app.choose_vcf(vcf)
+        wait_check('pre-check hg38')
+        assert app.runner.e.gene_list == str(panel) and app.gene_remove_button.winfo_manager()
+        assert G.SettingsFile(prog / 'seqverdict.json').get('gene_list_folder') == str(base)
+        assert 'panel' not in (prog / 'seqverdict.json').read_text(encoding='utf-8'), 'the list itself is not remembered'
+
+        step('0.5.10: "Delete": files, cache and folder gone, the gene list too; then "Use a file…"')
+        dlg, state_info, button, delete_button = open_dialog()
+        assert list((mane / 'cache').iterdir()), 'cache of the runs'
+        answers.append(False)
+        delete_button.invoke()
+        assert questions[-1][0] == 'Delete MANE 1.5 (NCBI), GRCh38?' and app.mane == mane, questions[-1]
+        assert f'{M.GFF_NAME} and {M.SUMMARY_NAME} (' in questions[-1][1] and ') are removed' in questions[-1][1]
+        assert '"Use a file…" brings them back.' in questions[-1][1], questions[-1]
+        answers.append(True)
+        delete_button.invoke()
+        assert not any(mane.iterdir()) and app.mane is None and app.gene_list == '', list(mane.iterdir())
+        assert state_info.cget('text') == 'not installed' and 'files deleted from' in dlg.text.cget('text')
+        assert 'Gene list removed: it needs the MANE data.' in log() and app.gene_button.instate(['disabled'])
+        dl = base / 'Downloads'
+        dl.mkdir()
+        (dl / M.SUMMARY_NAME.replace('.txt', ' (1).txt')).write_bytes(files_list[M.SUMMARY_NAME])
+        dlg.choose_file(str(dl / M.SUMMARY_NAME.replace('.txt', ' (1).txt')))
+        wait_s(app, lambda: 'Still missing' in dlg.text.cget('text'), 'first file taken', 20)
+        assert f'Still missing: {M.GFF_NAME}. ' in dlg.text.cget('text') and app.mane is None, dlg.text.cget('text')
+        assert dlg.text.cget('style') == 'Warn.TLabel' and str(button.cget('text')) == 'Resume'
+        photo(dlg, 'mane-3-one-file')
+        (dl / M.GFF_NAME).write_bytes(files_list[M.GFF_NAME])
+        dlg.choose_file(str(dl / M.GFF_NAME))
+        wait_s(app, lambda: state_info.cget('text') == 'installed', 'second file taken', 20)
+        assert app.mane == mane and dlg.text.cget('style') == 'Good.TLabel', dlg.text.cget('text')
+        close(dlg)
+        wait_check('pre-check after "Use a file…"')
+        assert app.runner.e.mane == str(mane) and app.gene_button.instate(['!disabled'])
+        assert not answers and not tk_error, (answers, tk_error)
+    finally:
+        p.stop()
+        srv.stop()
         app._destroy()
 
 
