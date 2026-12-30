@@ -84,8 +84,8 @@ The package README (`README.txt`) explains all buttons, columns and folders.
 ## Run from source (Windows or Linux)
 
 Requirements: Python 3.12 or newer (tested with 3.12 and 3.14), with tkinter for the graphical interface
-(on Linux, for example, install the `python3-tk` package), and llama.cpp release **b12774**
-([release page](https://github.com/ggml-org/llama.cpp/releases/tag/b12774); file names and SHA-256 checksums are listed in
+(on Linux, for example, install the `python3-tk` package), and llama.cpp release **b13368**
+([release page](https://github.com/ggml-org/llama.cpp/releases/tag/b13368); file names and SHA-256 checksums are listed in
 `seqverdict/llama_version.json`). Other llama.cpp builds may work, but have not been tested.
 
 The program expects its data directories **one level above** the `seqverdict/` source folder, in the repository root:
@@ -108,14 +108,14 @@ git clone https://github.com/pt7777/SeqVerdict.git
 cd SeqVerdict
 python3 -m venv .venv && .venv/bin/pip install -r seqverdict/requirements.txt
 mkdir -p llama/cpu llama/vulkan
-tar -xzf llama-b12774-bin-ubuntu-x64.tar.gz -C llama/cpu --strip-components=1
-tar -xzf llama-b12774-bin-ubuntu-vulkan-x64.tar.gz -C llama/vulkan --strip-components=1   # optional
+tar -xzf llama-b13368-bin-ubuntu-x64.tar.gz -C llama/cpu --strip-components=1
+tar -xzf llama-b13368-bin-ubuntu-vulkan-x64.tar.gz -C llama/vulkan --strip-components=1   # optional
 .venv/bin/python seqverdict/seqverdict_gui.py
 ```
 
 Windows (PowerShell): create the environment with `py -m venv .venv`, then install the requirements with
-`.venv\Scripts\pip install -r seqverdict\requirements.txt`. Unpack `llama-b12774-bin-win-cpu-x64.zip` into
-`llama\cpu\` and `llama-b12774-bin-win-vulkan-x64.zip` into `llama\vulkan\`. Start the program with
+`.venv\Scripts\pip install -r seqverdict\requirements.txt`. Unpack `llama-b13368-bin-win-cpu-x64.zip` into
+`llama\cpu\` and `llama-b13368-bin-win-vulkan-x64.zip` into `llama\vulkan\`. Start the program with
 `.venv\Scripts\python seqverdict\seqverdict_gui.py`.
 
 The graphical interface downloads the model, reference genomes, ClinVar and MANE data as described above.
@@ -169,7 +169,7 @@ curl -L -o mane/MANE.GRCh38.v1.5.summary.txt.gz https://ftp.ncbi.nlm.nih.gov/ref
 
 Median processing time per variant with Carbon-X Q5_K_M and a sequence context of ±2000 bases. Verdict only; 22 variants,
 all processed by the model (ClinVar pre-screening off); llama.cpp b12774. Measured with SeqVerdict 0.5.7 on Windows and
-0.5.8 on Linux. Later versions do not change the computation.
+0.5.8 on Linux. Later versions do not change the computation; since 0.5.10, the package contains llama.cpp b13368.
 
 | Hardware | OS | Device | s / variant | ≈ h per 1000 variants |
 |---|---|---|---|---|

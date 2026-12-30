@@ -201,7 +201,7 @@ def main():
         assert 'llama.cpp b1 (abc1234)' in val(app, 'device'), val(app, 'device')
         assert val(app, 'model_file').startswith('carbon-x-q8_0.gguf  (Q8_0'), val(app, 'model_file')
         assert app.start_button.instate(['disabled']) and app.excel_button.instate(['disabled'])
-        assert K.VERSION == '0.5.9' and app.advanced_button.cget('text') == 'Advanced settings…'
+        assert K.VERSION == '0.5.10' and app.advanced_button.cget('text') == 'Advanced settings…'
         assert val(app, 'clinvar').startswith('not installed (optional)'), val(app, 'clinvar')
         step('0.5.0: name SeqVerdict, generic subtitle, logo as window icon')
         assert app.title() == 'SeqVerdict', app.title()

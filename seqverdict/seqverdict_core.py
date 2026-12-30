@@ -8,7 +8,8 @@ no model request, plus display columns ClinVar_*, Normalized_Variant, VAF, Depth
 as skipped only lines without a model verdict, verdicts from an earlier run are named;
 0.5.8: findings of the cloud review: short data lines no longer stop the Excel file, no "spaces instead of
 tabs" note for short tab-separated lines, Run sheet line "Excel rows"; 0.5.9: all names, texts and file keys
-in English, ClinVar index schema 2; progress files of earlier versions are not continued).
+in English, ClinVar index schema 2; progress files of earlier versions are not continued; 0.5.10: optional MANE
+columns and gene list (mane_stage.py)).
 
 Unfiltered VCF in -> every variant as a sequence pair (plus strand, window from the genome) to the
 DNA language model Carbon-X (llama-server, /v1/chat/completions) -> Excel out (all VCF lines + verdict).
@@ -44,7 +45,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 PROGRAM = "SeqVerdict"
-VERSION = "0.5.9"
+VERSION = "0.5.10"
 CLINVAR_LIST_MAX = 1000        # 0.5.7 (B3): ClinVar decisions for the GUI result list (progress file)
 PURPOSE = "research tool for DNA variants (germline or somatic)"
 WINDOW_DEFAULT = 2000         # bases per side (until 0.5.3: 500; ±2000 hit 75 percent instead of 69 in the window measurement series)
