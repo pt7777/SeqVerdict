@@ -12,8 +12,8 @@ and both GRCh38 (hg38) and hg19.
   the model from Hugging Face, reference genomes from UCSC, and ClinVar and MANE data from NCBI.
 - Optional ClinVar pre-screening: variants with a clear ClinVar classification are assigned that classification from a local
   copy of ClinVar and bypass the model. All other variants are sent to the model.
-- Optional gene annotation: gene, transcript, consequence and HGVS notation on MANE transcripts, and a gene list that marks
-  the variants in scope.
+- Optional gene annotation: gene, transcript, consequence and HGVS notation on MANE transcripts, and a gene list or gene
+  panels (from an Excel file) that mark the variants in scope.
 - A prebuilt Windows application is available. You can also run SeqVerdict from source on Windows or Linux, either with
   the graphical interface or from the command line.
 
@@ -147,8 +147,8 @@ Terms and notation follow Ensembl VEP, with a few differences where VEP's notati
 example, a frame shift in the stop codon is written as an extension (`p.Ter212GluextTer6`), because the protein gets longer;
 VEP writes `p.Ter212=`. The top of `mane.py` lists all differences.
 
-A gene list is a text file with one gene symbol per line or, on the command line, a
-[panel from an Excel file](#gene-panels-from-an-excel-file). The column `Gene_List` then shows `in scope` for variants in an
+A gene list is a text file with one gene symbol per line or, from version 0.5.11, one or more
+[panels from an Excel file](#gene-panels-from-an-excel-file). The column `Gene_List` then shows `in scope` for variants in an
 exon of a listed gene, with each exon widened by 50 bases on both sides. Variants elsewhere are
 `in scope (known position)` if ClinVar links them to a listed gene with a (likely) pathogenic or a comparable somatic
 classification, otherwise `outside`. The `Run` sheet states the exact rule. No variant is left out of the Excel file.
@@ -156,8 +156,8 @@ classification, otherwise `outside`. The `Run` sheet states the exact rule. No v
 These columns are for display only. They change neither the ClinVar pre-screening nor the model's verdict.
 
 **Graphical interface** (from version 0.5.10): "Download…" → "MANE 1.5 (NCBI), GRCh38" fetches both files. "Gene list…" in
-the main window selects the gene list. For a VCF file that is already assessed, "Rewrite Excel" then writes the new columns
-without running the model again.
+the main window selects a text file or an Excel file with panels. For a VCF file that is already assessed, "Rewrite Excel"
+then writes the new columns without running the model again.
 
 **Command line:** `--mane auto` uses the files in `mane/`; `--gene-list` names the gene list and `--gene-pad N` changes the
 50 bases. Without the graphical interface, download the two files first:
@@ -172,8 +172,14 @@ curl -L -o mane/MANE.GRCh38.v1.5.summary.txt.gz https://ftp.ncbi.nlm.nih.gov/ref
 
 ### Gene panels from an Excel file
 
-From version 0.5.11, `--gene-list` also reads an Excel file (`.xlsx`) with one column per panel and the panel name above the
-genes. `--panel` names the panel and can be repeated. `--panel-sheet` names the sheet if the file has more than one:
+From version 0.5.11, a gene list can also be an Excel file (`.xlsx`) with one column per panel and the panel name above its
+genes. The row with the panel names is the first one in which more than half of the used columns contain text, so a title or
+a row of counts above it does no harm.
+
+**Graphical interface:** After you choose the file with "Gene list…", a window shows its sheets and panels. Select one or more
+panels; a gene in several panels counts once. The file and the sheet are remembered for the next time, the panels are not.
+
+**Command line:** `--panel` names the panel and can be repeated. `--panel-sheet` names the sheet if the file has more than one:
 
 ```sh
 .venv/bin/python seqverdict/seqverdict_core.py sample.vcf.gz --llama-server llama/cpu/llama-server \
@@ -181,8 +187,7 @@ genes. `--panel` names the panel and can be repeated. `--panel-sheet` names the 
     --gene-list panels.xlsx --panel-sheet Panels --panel "Solid A" --panel "Solid B"
 ```
 
-Without `--panel`, the program stops and lists the panels of the sheet. The row with the panel names is the first one in which
-more than half of the used columns contain text, so a title or a row of counts above it does no harm.
+Without `--panel`, the program stops and lists the panels of the sheet.
 
 Previous gene symbols, and newer ones that MANE does not use yet, lead to the MANE gene, for example `FAM46C` to `TENT5C`. This
 also applies to text files. The names come from HGNC (`seqverdict/hgnc_names.tsv`); a name that stood for more than one gene is

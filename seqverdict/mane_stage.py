@@ -7,8 +7,8 @@ lies in the region of a gene list file. Nothing of this goes into the classifica
 DNA model: the columns are display only, like the ClinVar columns.
 
 Call from seqverdict_core.py (no own command line): the Run opens one Stage for each pass
-(pre-check, run, Excel) via open_stage(). seqverdict_gui.py reads a chosen gene list with
-read_gene_list() and deletes the cache with remove_cache(); the names and checksums of the two
+(pre-check, run, Excel) via open_stage(). Gene lists are read by gene_lists.py.
+seqverdict_gui.py deletes the cache with remove_cache(); the names and checksums of the two
 MANE files for the download are in seqverdict_download.py.
 """
 from __future__ import annotations
@@ -44,8 +44,6 @@ NO_MANE = "not looked up: no MANE data"
 HG19_STATUS = "not looked up: genome hg19 (MANE data are GRCh38)"
 NO_TRANSCRIPT = "no MANE transcript within 5000 bp"
 
-LIST_MAX_BYTES = 1_000_000               # all MANE symbols together have about 140 kB
-
 
 class ManeStageError(seqverdict_core.CoreError):
     """Error with the MANE data or the gene list (message in English)."""
@@ -74,28 +72,6 @@ def auto_mane_dir() -> str:
     """Folder for --mane auto: <program folder>/mane if both MANE files are there, else ""."""
     d = seqverdict_core.program_folder() / "mane"
     return str(d) if is_mane_dir(d) else ""
-
-
-def read_gene_list(fpath) -> list:
-    """Symbols of the gene list file: one symbol per line, # comments, blank lines ignored,
-    duplicates once. UTF-8, or UTF-16 with a byte order mark ("Unicode Text" of Excel).
-    Raises ManeStageError when the file is missing, not readable or far too large."""
-    p = Path(fpath)
-    try:
-        if p.stat().st_size > LIST_MAX_BYTES:
-            raise ManeStageError(f"gene list is too large (over {LIST_MAX_BYTES // 1000} kB): {p}")
-        raw = p.read_bytes()
-        text = raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
-    except FileNotFoundError:
-        raise ManeStageError(f"gene list not found: {p}") from None
-    except (OSError, UnicodeDecodeError) as ex:
-        raise ManeStageError(f"gene list cannot be read: {p} ({ex})") from None
-    symbols = []
-    for line in text.splitlines():
-        s = line.split("#")[0].strip()
-        if s and s not in symbols:
-            symbols.append(s)
-    return symbols
 
 
 def _load_db(mane_dir):
@@ -156,8 +132,8 @@ def _known_position(cv: dict, genes: set) -> bool:
 
 
 def _load_gene_list(gene_list):
-    """A gene list file as a gene_lists.GeneList (text list or Excel); its errors are
-    ManeStageErrors, like the errors of read_gene_list()."""
+    """A gene list file as a gene_lists.GeneList (text list or Excel); its errors become
+    ManeStageErrors."""
     import gene_lists
     try:
         return gene_lists.load(Path(gene_list))
@@ -180,8 +156,8 @@ class Stage:
         self.gff_sha = _sha256(self.mane_dir / GFF_NAME)
         self.db = _load_db(self.mane_dir)
         # the gene list is read and validated before the genome is opened, so a missing or
-        # unusable list cannot leave the genome file open; a gene_lists.GeneList (an opened
-        # Excel file, read once per Run) or a path of a text list (the GUI still passes one)
+        # unusable list cannot leave the genome file open; a gene_lists.GeneList (read once
+        # per Run) or the path of a text list
         self.symbols = []          # entries of the gene list (as written)
         self.found = set()         # matched MANE gene symbols
         self.not_found = []        # entries without a MANE match, and the cells of a panel

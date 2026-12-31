@@ -533,21 +533,46 @@ class TestPanelChoice(BookBase):
         self.assertEqual(gl.label, 'list.csv, sheet "Panels", panel "Solid B"')
 
 
+class TestFromBook(BookBase):
+    """from_book(): the graphical interface shows an opened file and takes the panels from it."""
+
+    def test_same_as_load(self):
+        path = build_panel_book(self.tmp / "panels.xlsx")
+        book = G.PanelBook(path)
+        for panels in (("Solid A",), ("Solid A", "Blood")):
+            opened, loaded = G.from_book(book, panels, "Panels"), G.load(path, panels, "Panels")
+            for k in ("label", "sha", "entries", "cells", "notes"):
+                self.assertEqual(getattr(opened, k), getattr(loaded, k), (panels, k))
+
+    def test_contents_as_shown(self):
+        # the file changes or disappears after it was opened: the list is the one that was shown
+        path = build_book(self.tmp / "p.xlsx", {"S": (["P"], [["JAK2", "KRAS"]])})
+        book = G.PanelBook(path)
+        book.sheet("S")
+        build_book(path, {"S": (["P"], [["TP53"]])})
+        path.unlink()
+        self.assertEqual(G.from_book(book, ["P"], "S").entries, ["JAK2", "KRAS"])
+        self.assertIn('has no panel "Q"', self.error_of(G.from_book, book, ["Q"], "S"))
+
+
 class TestTextList(BookBase):
-    """The text list rules stay those of read_gene_list: comments, blanks, dedup, size."""
+    """Text lists: comments, blanks, duplicates, encodings of Excel, size."""
 
     def test_entries(self):
-        gl = G.load(self.text_list("t.txt", "# comment\nJAK2\n\njak2\n# x\nKRAS\n"))
+        gl = G.load(self.text_list("t.txt", "# comment\nJAK2\n\njak2\n# x\nKRAS\nJAK2 # again\n"))
         self.assertEqual(gl.entries, ["JAK2", "jak2", "KRAS"])
         self.assertEqual(gl.cells, [])
         self.assertEqual(gl.count, 3)
         self.assertEqual(gl.label, "t.txt")
         self.assertIsNone(gl.sheet)
 
-    def test_utf16(self):
-        p = self.tmp / "u.txt"
-        p.write_bytes(b"\xff\xfe" + "JAK2\r\nKRAS\r\n".encode("utf-16-le"))
-        self.assertEqual(G.load(p).entries, ["JAK2", "KRAS"])
+    def test_encodings(self):
+        # "Unicode Text" of Excel is UTF-16 with a byte order mark and CRLF, "CSV UTF-8" has a UTF-8 one
+        text = "# comment \u00e4\r\nJAK2\r\nKRAS\r\n"
+        for codec, bom in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff"), ("utf-8", b"\xef\xbb\xbf")):
+            p = self.tmp / f"{codec}.txt"
+            p.write_bytes(bom + text.encode(codec))
+            self.assertEqual(G.load(p).entries, ["JAK2", "KRAS"], codec)
 
     def test_empty(self):
         self.assertEqual(self.error_of(G.load, self.text_list("e.txt", "# only\n\n")),

@@ -10,6 +10,7 @@ DNA variants (germline or somatic), no diagnostics.
 
 Start:  python seqverdict_gui.py [VCF] [--llama-server PATH] [--llama-vulkan PATH] [--model-file GGUF] [--genome-folder DIR]
                              [--settings FILE] [--device auto|cpu|gpu] [--autostart]
+                             [--gene-list FILE [--panel NAME ...] [--panel-sheet NAME]]
         Defaults in the program directory (next to the .exe, otherwise one level above the source folder): llama/cpu/ and
         llama/vulkan/ (each with llama-server(.exe); without llama/cpu/ the first llama-server under llama/), the
         .gguf files in models/ (several: choose in the interface), genome/ with hg19.2bit and hg38.2bit.
@@ -52,6 +53,9 @@ With both files the MANE columns of the Excel file are filled. Row "Genes (MANE)
 file with one gene symbol per line for the column Gene_List. The list stays until it is changed, removed or the
 program is closed: it is deliberately not remembered, because a list left over from another panel would be worse
 than an empty column. Display only: neither ClinVar nor the DNA model is affected.
+Gene panels (0.5.11, gene_lists.py): "Gene list…" also takes an Excel file with one column per panel. A window shows
+its sheets and panels (PanelDialog). File and sheet are remembered (seqverdict.json "gene_list_book"), the panels are
+not, for the same reason. --gene-list, --panel and --panel-sheet do the same at the start (for the package test).
 """
 from __future__ import annotations
 
@@ -76,6 +80,7 @@ import seqverdict_core as K
 import seqverdict_download as L
 import seqverdict_server as S
 import clinvar_stage as C
+import gene_lists as GL
 import mane_stage as M
 
 L.CLIENT = f'{K.PROGRAM}/{K.VERSION}'
@@ -128,6 +133,11 @@ def approx(s) -> str:
 def clock_text(s) -> str:
     s = int(s)
     return f'{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}' if s >= 3600 else f'{s // 60}:{s % 60:02d}'
+
+
+def capital(x) -> str:
+    """Text of an error with a capital letter at the start."""
+    return str(x)[:1].upper() + str(x)[1:]
 
 
 def size_text(n) -> str:
@@ -405,6 +415,153 @@ class AdvancedDialog(Dialog):
                          'clinvar_decides': self.clinvar_choice.get()} if val else None
         self.picked = self.clinvar_choice = None        # release the Tk variables here in the main thread: otherwise the memory cleanup clears them
         self.destroy()          # later, possibly in the worker thread ("main thread is not in main loop")
+
+
+class PanelDialog(Dialog):
+    """"Gene list…" with an Excel file (0.5.11): its sheets and the panels of the chosen sheet with the number of their
+    symbols; "Other file…" opens another Excel file or takes a text list. The file is read in the worker thread of the
+    app (a large one takes seconds), Tk only in the main thread.
+    result = {'path', 'sheet', 'panels', 'gene_list'}, {'path'} for a text list, None on Cancel."""
+    HINT = 'Click a panel. For several panels, hold Ctrl (or Shift) while clicking.'
+
+    def __init__(self, app, fpath, sheet=''):
+        super().__init__(app, 'Gene list: panels of an Excel file', '', (('Use panels', True), ('Cancel', None)))
+        self.app = app
+        self.fpath = Path(fpath)
+        self.book = self.sheet = self.chosen = None     # PanelBook, PanelSheet, GeneList of the selected panels
+        self.panels = ()                                # names of the selected panels
+        self._nr = 0                                    # number of the last reading: an older result is ignored
+        self._closed = False
+        i, width_px = self.content_value, app.px(430)
+        head = ttk.Frame(i)
+        head.pack(fill='x')
+        head.columnconfigure(1, weight=1)
+        for row, text in enumerate(('File', 'Sheet')):
+            ttk.Label(head, text=text, style='Bold.TLabel').grid(row=row, column=0, sticky='nw', padx=(0, 12),
+                                                                 pady=(3 + 7 * row, 0))
+        self.file_label = ttk.Label(head, wraplength=width_px, justify='left')
+        self.file_label.grid(row=0, column=1, sticky='nw', pady=(3, 0))
+        self.other_button = ttk.Button(head, text='Other file…', command=self.choose_file)
+        self.other_button.grid(row=0, column=2, sticky='ne', padx=(12, 0))
+        self.sheet_field = ttk.Combobox(head, state='readonly', width=40)
+        self.sheet_field.grid(row=1, column=1, sticky='w', pady=(7, 0))
+        self.sheet_field.bind('<<ComboboxSelected>>', lambda e: self.show_sheet(self.sheet_field.get()))
+        tab = ttk.Frame(i)
+        tab.pack(fill='both', expand=True, pady=(12, 0))
+        b = self.table = ttk.Treeview(tab, columns=('panel', 'symbols'), show='headings', selectmode='extended',
+                                      height=12)
+        for column_no, title_text, width, anchor_pos in (('panel', 'Panel', 380, 'w'), ('symbols', 'Symbols', 90, 'e')):
+            b.heading(column_no, text=title_text, anchor=anchor_pos)
+            b.column(column_no, width=app.px(width), stretch=column_no == 'panel', anchor=anchor_pos)
+        sb = ttk.Scrollbar(tab, orient='vertical', command=b.yview)
+        b.configure(yscrollcommand=sb.set)
+        sb.pack(side='right', fill='y')
+        b.pack(side='left', fill='both', expand=True)
+        b.bind('<<TreeviewSelect>>', lambda e: self._selected())
+        b.bind('<Double-1>', lambda e: self.done(True) if b.identify_row(e.y) else None)
+        self.info = ttk.Label(i, wraplength=app.px(500), justify='left')
+        self.info.pack(anchor='w', fill='x', pady=(8, 0))
+        self._open(sheet)
+
+    def _say(self, text, colour='pale') -> None:
+        self.info.configure(text=text, style=LABEL_STYLE[colour])
+
+    def _work(self, fn, ok) -> None:
+        """fn in the worker thread of the app (it must not refer to this window), then ok(result) in the main thread."""
+        self._nr += 1
+        nr = self._nr
+        self.sheet = self.chosen = None
+        self.table.delete(*self.table.get_children())
+        self.buttons['Use panels'].state(['disabled'])
+        self._say('Reading the Excel file …')
+
+        def current(then):
+            return lambda val: then(val) if nr == self._nr and not self._closed else None
+        self.app.order(fn, current(ok), current(self._read_error))
+
+    def _read_error(self, x) -> None:
+        self._say(capital(x) if isinstance(x, K.CoreError) else f'Program error: {type(x).__name__}: {x}', 'err')
+        if not isinstance(x, K.CoreError):
+            self.app.program_error(x)
+
+    def _open(self, sheet) -> None:
+        """Opens self.fpath; then the given sheet or, if the file has only one, that one."""
+        self.book = None
+        self.file_label.configure(text=str(self.fpath))
+        self.sheet_field.configure(values=())
+        self.sheet_field.set('')
+        fpath = self.fpath
+        self._work(lambda: GL.PanelBook(fpath), lambda book: self._opened(book, sheet))
+
+    def _opened(self, book, sheet) -> None:
+        self.book = book
+        names = book.sheet_names
+        self.sheet_field.configure(values=names, height=min(20, max(1, len(names))))
+        if sheet in names or len(names) == 1:
+            return self.show_sheet(sheet if sheet in names else names[0])
+        self._say('Choose the sheet with the gene panels.' if names else 'This file has no sheet with cells.',
+                  'accent' if names else 'err')
+
+    def show_sheet(self, name) -> None:
+        if self.book is None:
+            return                              # the file is still being read
+        self.sheet_field.set(name)
+        book = self.book
+        self._work(lambda: book.sheet(name), self._sheet_read)
+
+    def _sheet_read(self, sheet) -> None:
+        self.sheet = sheet
+        for k, p in enumerate(sheet.panels):
+            self.table.insert('', 'end', iid=str(k), values=(p.name, len(p.entries) + len(p.cells)))
+        if not sheet.panels:
+            return self._say('This sheet has no panels. Expected: one column per panel, the panel name above its genes.',
+                             'err')
+        self.table.focus_set()
+        self.table.focus('0')
+        self._say(self.HINT)
+
+    def _selected(self) -> None:
+        """Number of symbols of the selected panels, or why they cannot be used (empty, the same name twice)."""
+        if self.sheet is None:
+            return                              # the rows of the previous sheet are gone, the next one is being read
+        picked = [self.sheet.panels[int(k)].name for k in self.table.selection()]
+        self.panels, self.chosen = tuple(picked), None
+        if not picked:
+            self._say(self.HINT)
+        else:
+            try:
+                self.chosen = gl = GL.from_book(self.book, picked, self.sheet.name)
+            except GL.GeneListError as x:
+                self._say(capital(x), 'err')
+            else:
+                several = len(picked) > 1
+                text = (f'{len(picked)} panels chosen' if several else f'Panel "{picked[0]}" chosen') + \
+                    f': {gl.count} symbols' + (' (a gene in several panels counts once).' if several else '.')
+                self._say('\n'.join([text, *gl.notes]), 'warn' if gl.notes else 'text')
+        self.buttons['Use panels'].state(['!disabled'] if self.chosen else ['disabled'])
+
+    def choose_file(self) -> None:
+        """"Other file…": another Excel file stays in this window, a text list closes it."""
+        fpath = self.app.gene_list_file(self, self.fpath.parent)
+        if not fpath:
+            return
+        try:
+            workbook = GL.is_workbook(fpath)
+        except GL.GeneListError as x:
+            return self._say(capital(x), 'err')
+        if not workbook:
+            return self.done({'path': fpath})
+        sheet = self.sheet_field.get() if Path(fpath) == self.fpath else ''    # the same file, e.g. after a change
+        self.fpath = Path(fpath)
+        self._open(sheet)
+
+    def done(self, val) -> None:
+        if val is True:
+            if self.chosen is None:
+                return                          # Return key or double click without a usable panel
+            val = {'path': str(self.fpath), 'sheet': self.sheet.name, 'panels': self.panels, 'gene_list': self.chosen}
+        self._closed = True
+        super().done(val)
 
 
 class DownloadDialog(Dialog):
@@ -992,7 +1149,7 @@ class App(tk.Tk):
         self.clinvar = None                   # newest valid ClinVar index (0.5.6) or None
         self.clinvar_meta = {}
         self.mane = None                      # folder with both MANE files (0.5.10) or None
-        self.gene_list, self.gene_symbols = '', 0     # chosen gene list: path, number of symbols (not remembered)
+        self.gene_list_clear()                # chosen gene list (not remembered)
         self.worker = Worker(self._post.put)
         self.worker.start()
         self._build()
@@ -1507,7 +1664,12 @@ class App(tk.Tk):
         self.mane = folder if L.set_state(folder, L.catalog('mane'))[0] == 'present' else None
         if self.mane is None and self.gene_list:
             self.log_sink('Gene list removed: it needs the MANE data.')
-            self.gene_list, self.gene_symbols = '', 0
+            self.gene_list_clear()
+
+    def gene_list_clear(self) -> None:
+        """No gene list. Otherwise: path, for an Excel file also panels and sheet (0.5.11), label and number of symbols."""
+        self.gene_list, self.gene_panels, self.gene_sheet = '', (), ''
+        self.gene_label, self.gene_symbols = '', 0
 
     def mane_changed(self) -> None:
         """After download, "Use a file…" or "Delete": search again, display (VCF checks after_download)."""
@@ -1532,55 +1694,101 @@ class App(tk.Tk):
             return self.val('mane', f'{L.MANE_RELEASE}: not used, this VCF is hg19 (MANE data are GRCh38)', 'pale')
         if not self.gene_list:
             return self.val('mane', f'{L.MANE_RELEASE}, no gene list (optional: a text file with one gene symbol per '
-                                    'line)')
-        text = f'{L.MANE_RELEASE} with gene list {Path(self.gene_list).name}: {self.gene_symbols} symbols'
+                                    'line, or an Excel file with gene panels)')
+        text = f'{L.MANE_RELEASE} with gene list {self.gene_label}: {self.gene_symbols} symbols'
         if v is not None and v['mane']['symbols']:
-            text += f', {v["mane"]["found"]} in MANE'
+            text += self._found_text()
             if v['mane']['gene_list']:
                 text += '; ' + self._scope_text()
         self.val('mane', text)
+
+    def _found_text(self) -> str:
+        """', 19 genes in MANE, 1 not found' as in the sheet "Run" (two entries can mean the same gene)."""
+        m = self.v['mane']
+        return f', {m["found"]} genes in MANE' + (f', {len(m["not_found"])} not found' if m['not_found'] else '')
 
     def _scope_text(self) -> str:
         """Counts of the column Gene_List (from K.write_excel), e.g. '12 in scope, 9 outside'."""
         return ', '.join(f'{n} {k}' for k, n in sorted(self.v['mane']['gene_list'].items()))
 
     def choose_gene_list(self) -> None:
+        """"Gene list…": the Excel file used last shows its panels right away (0.5.11), otherwise first the file dialog."""
         if self.mane is None or self.app_state in ('check', 'running', 'stops'):
             return
-        start = self.file_path.get('gene_list_folder')
-        fpath = filedialog.askopenfilename(
-            parent=self, title='Choose a gene list (text file with one gene symbol per line)',
-            initialdir=start if start and os.path.isdir(start) else None,
-            filetypes=[('Text files', '*.txt *.csv'), ('All files', '*')])
+        book = self.file_path.get('gene_list_book')
+        fpath = str(book.get('path') or '') if isinstance(book, dict) else ''
+        if fpath and os.path.isfile(fpath):
+            return self._choose_panels(fpath, book.get('sheet'))
         if fpath:
+            self.log_sink(f'Excel file with the gene panels not found: {fpath}')
+        fpath = self.gene_list_file(self)
+        if not fpath:
+            return
+        try:
+            workbook = GL.is_workbook(fpath)
+        except GL.GeneListError as x:
+            return self._gene_list_refused(x)
+        if workbook:
+            self._choose_panels(fpath)
+        else:
             self.set_gene_list(fpath)
 
-    def set_gene_list(self, fpath) -> None:
-        """Gene list for the column Gene_List ('' = none). It is read right away: an unusable file is refused and the
-        list stays as it was. A chosen VCF is then checked again; finished variants stay, only the Excel file is new."""
-        if self.app_state in ('check', 'running', 'stops') or (fpath and self.mane is None):
+    def gene_list_file(self, parent_widget, folder=None) -> str:
+        """File dialog for a gene list (text or Excel), '' on Cancel."""
+        start = folder or self.file_path.get('gene_list_folder')
+        return filedialog.askopenfilename(
+            parent=parent_widget, title='Choose a gene list (text file, or Excel file with gene panels)',
+            initialdir=str(start) if start and os.path.isdir(start) else None,
+            filetypes=[('Gene lists', '*.txt *.csv *.xlsx *.xlsm'), ('All files', '*')]) or ''
+
+    def panel_dialog(self, fpath, sheet='') -> PanelDialog:
+        return PanelDialog(self, fpath, sheet)
+
+    def _choose_panels(self, fpath, sheet='') -> None:
+        res = self.panel_dialog(fpath, sheet).wait()
+        if not res:
             return
-        n = 0
+        if 'panels' not in res:                 # "Other file…" with a text list; the Excel file stays remembered
+            self.set_gene_list(res['path'])
+        elif self.set_gene_list(res['path'], res['panels'], res['sheet'], res['gene_list']):
+            self.file_path.set_value('gene_list_book', {'path': res['path'], 'sheet': res['sheet']})
+
+    def _gene_list_refused(self, x) -> None:
+        self.log_sink(f'Gene list not used: {x}')
+        if self.autostart:                      # no window that waits for a click
+            return self._autostart_end(False, f'Gene list: {x}')
+        self.ask('Gene list not used', f'{capital(x)}\n\nA gene list is a text file with one gene symbol per line, e.g. a '
+                 'column copied from Excel into Notepad and saved. Empty lines and comments after # are allowed. An Excel '
+                 'file (.xlsx) with one column per panel and the panel name above its genes works too.', (('OK', True),))
+
+    def set_gene_list(self, fpath, panels=(), sheet='', gene_list=None) -> bool:
+        """Gene list for the column Gene_List ('' = none), from an Excel file its panels (gene_list = what the panel window
+        has already read). An unusable file is refused and the list stays as it was. A chosen VCF is then checked again;
+        finished variants stay, only the Excel file is new. True = the list is used."""
+        if self.app_state in ('check', 'running', 'stops') or (fpath and self.mane is None):
+            return False
         if fpath:
             try:
-                n = len(M.read_gene_list(fpath))
-                if not n:
-                    raise M.ManeStageError(f'gene list contains no gene symbol: {fpath}')
-            except M.ManeStageError as x:
-                self.log_sink(f'Gene list not used: {x}')
-                self.ask('Gene list not used', f'{str(x)[0].upper()}{str(x)[1:]}\n\nA gene list is a text file with one '
-                         'gene symbol per line, e.g. a column copied from Excel into Notepad and saved. Empty lines '
-                         'and comments after # are allowed.', (('OK', True),))
-                return
+                gl = gene_list or GL.load(fpath, panels, sheet)
+            except GL.GeneListError as x:
+                self._gene_list_refused(x)
+                return False
             self.file_path.set_value('gene_list_folder', str(Path(fpath).parent))
-        self.gene_list, self.gene_symbols = str(fpath), n
-        self.log_sink(f'Gene list chosen: {fpath} ({n} symbols).' if fpath else 'Gene list removed.')
+            self.gene_list, self.gene_panels, self.gene_sheet = str(fpath), tuple(panels), sheet
+            self.gene_label, self.gene_symbols = gl.label, gl.count
+            # the label starts with the file name; sheet and panels follow after the path
+            self.log_sink(f'Gene list chosen: {fpath}{gl.label[len(Path(fpath).name):]} ({gl.count} symbols).')
+        else:
+            self.gene_list_clear()
+            self.log_sink('Gene list removed.')
         if not self.vcf:
-            return self._show_mane()
+            self._show_mane()
+            return True
         runner = self.runner
         self.excel = None                       # written with the previous list
         self.choose_vcf(self.vcf, assembly=runner.e.assembly if runner else 'auto', anyway=runner.e.anyway if runner else False,
                          new_file=False)
+        return True
 
     def drive_notes(self) -> list:
         if L.is_fat(self.program_folder):
@@ -1865,6 +2073,17 @@ class App(tk.Tk):
         self.after(1000, self._clock)
 
     # ------------------------------------------------------------ Choose and check VCF
+    def arguments(self, vcf, gene_list='', panels=(), sheet='') -> None:
+        """Gene list and VCF of the command line. With --autostart an unusable list ends the program (_gene_list_refused)."""
+        ok = True
+        if gene_list and self.mane is None:
+            ok = False
+            self._gene_list_refused(GL.GeneListError(f'gene list without MANE data: {gene_list}'))
+        elif gene_list:
+            ok = self.set_gene_list(gene_list, panels, sheet)
+        if vcf and (ok or not self.autostart):
+            self.choose_vcf(vcf)
+
     def vcf_dialog(self) -> None:
         start = self.file_path.get('last_folder')
         fpath = filedialog.askopenfilename(
@@ -1897,7 +2116,8 @@ class App(tk.Tk):
                             output_folder=self.output_folder, name_suffix=self._name_suffix(),
                             clinvar=str(self.clinvar) if self.clinvar else '',      # 0.5.6
                             clinvar_decides=self.clinvar_decides(),
-                            mane=str(self.mane) if self.mane else '', gene_list=self.gene_list)     # 0.5.10
+                            mane=str(self.mane) if self.mane else '', gene_list=self.gene_list,     # 0.5.10
+                            panels=self.gene_panels, panel_sheet=self.gene_sheet)      # 0.5.11
         runner = K.Run(e, report=lambda t: self._post.put(('report', t)))
         self.runner = self.v = self.ps = None
         self._empty_precheck('…')
@@ -1929,7 +2149,9 @@ class App(tk.Tk):
                            f'for {c["skipped"]}.')
         m = v['mane']
         if m['symbols']:
-            self.log_sink(f'Gene list {m["list_name"]}: {m["symbols"]} symbols, {m["found"]} in MANE.')
+            self.log_sink(f'Gene list {m["label"]}: {m["symbols"]} symbols{self._found_text()}.')
+        if m['mapped']:
+            self.log_sink(f'Gene list mapped: {"; ".join(m["mapped"])}')
         for w_ in v['warnings']:
             self.log_sink('Warning: ' + w_)
         self._set_state('ready')
@@ -2079,7 +2301,7 @@ class App(tk.Tk):
                + ('(clear variants skip the DNA model)' if runner.e.clinvar_decides else '(lookup only)'))
               if runner.e.clinvar else 'without ClinVar')
         mn = ('without MANE' if not runner.e.mane else f'MANE {L.MANE_RELEASE}'
-              + (f' with gene list {Path(runner.e.gene_list).name}' if runner.e.gene_list else ''))
+              + (f' with gene list {self.v["mane"]["label"]}' if runner.e.gene_list else ''))
         self.log_sink(f'Start: {Path(self.vcf).name}, reasoning {"on" if runner.e.reasoning else "off"}, '
                        f'{device}, {K.model_info(self.model_file)[0]}, {mn}, {cv}.')
         self._set_state('running')
@@ -2220,7 +2442,7 @@ class App(tk.Tk):
         self.excel = res['excel']
         self.log_sink(f'{text} (reasoning {"on" if reasoning else "off"}).')
         if self.v['mane']['gene_list']:
-            self.log_sink(f'Gene list {self.v["mane"]["list_name"]}: {self._scope_text()}.')
+            self.log_sink(f'Gene list {self.v["mane"]["label"]}: {self._scope_text()}.')
         excel_only = self._excel_only
         if excel_only and alt:
             self.log_sink(f'Excel file rewritten from the saved progress: {self.excel}')
@@ -2356,7 +2578,9 @@ class App(tk.Tk):
             server.stop(wait_s=0)
         try:
             for no in self.tk.call('after', 'info'):      # do not let clock and _fetch fire after closing
-                self.after_cancel(no)
+                # not after_cancel(): it fails on timers of Tk itself (progress bar during the pre-check), and up to
+                # 0.5.10 the window then stayed open for good
+                self.tk.call('after', 'cancel', no)
         except tk.TclError:
             pass
         try:
@@ -2379,9 +2603,17 @@ def main(argv=None) -> None:
     p.add_argument('--device', choices=('auto', 'cpu', 'gpu'), default='auto',
                    help='force a device (for tests, takes precedence over "Advanced settings…"; default: the device test '
                         'or the choice there)')
+    p.add_argument('--gene-list', default='', metavar='FILE',
+                   help='gene list for the column Gene_List (for tests; needs the MANE data): text file, or Excel file '
+                        'with --panel')
+    p.add_argument('--panel', action='append', default=[], metavar='NAME', help='panel of an Excel gene list (repeatable)')
+    p.add_argument('--panel-sheet', default='', metavar='NAME',
+                   help='sheet of an Excel gene list (only needed with several sheets)')
     p.add_argument('--autostart', action='store_true',
                    help='start after the pre-check, close at the end; result in logs/autostart.json')
     a = p.parse_args(argv)
+    if (a.panel or a.panel_sheet) and not a.gene_list:
+        p.error('--panel and --panel-sheet need --gene-list')
     if sys.platform == 'win32':
         try:                                   # sharp font at scaling above 100 %
             import ctypes
@@ -2400,8 +2632,7 @@ def main(argv=None) -> None:
               models=[Path(a.model_file)] if a.model_file else GE.find_models(folder), genome_folder=a.genome_folder,
               settings=settings, force=a.device, log_folder=log_folder_for(settings.parent),
               autostart=a.autostart, program_folder=folder, offer_download=True)
-    if a.vcf:
-        app.after_idle(lambda: app.choose_vcf(a.vcf))
+    app.after_idle(lambda: app.arguments(a.vcf, a.gene_list, a.panel, a.panel_sheet))
     app.mainloop()
 
 

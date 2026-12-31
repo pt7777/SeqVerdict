@@ -8,8 +8,8 @@ newer symbols of hgnc_names.tsv. The reader of the result must be able to
 check everything: which file, sheet and panel, which name became which gene, what was not
 found. A gene must never get lost silently, and nothing is guessed silently.
 
-Called by seqverdict_core.py and mane_stage.py; the graphical interface will use this module
-too (it keeps mane_stage.read_gene_list for plain text lists).
+Called by seqverdict_core.py and mane_stage.py. The graphical interface opens an Excel file as
+PanelBook, shows its sheets and panels, and takes the chosen ones with from_book().
 """
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ ZIP_MAGIC = b"PK\x03\x04"
 XLS_MAGIC = bytes.fromhex("d0cf11e0a1b11ae1")
 
 BOOK_MAX_BYTES = 20_000_000               # an Excel file with panels is not larger
-LIST_MAX_BYTES = 1_000_000                # plain text list, as in mane_stage.read_gene_list
+LIST_MAX_BYTES = 1_000_000                # plain text list; all MANE symbols together have about 140 kB
 
 NAMES_FILE = HERE / "hgnc_names.tsv"      # previous and newer symbols of the MANE genes
 NAME_KINDS = ("previous", "newer")
@@ -325,7 +325,13 @@ def load(path, panels=(), sheet="") -> GeneList:
 
 def _load_panels(p, panels, sheet) -> GeneList:
     """The chosen panels of an Excel file; every reason why there are none is an error."""
-    book = PanelBook(p)
+    return from_book(PanelBook(p), panels, sheet)
+
+
+def from_book(book, panels, sheet="") -> GeneList:
+    """Like load() for an Excel file that is already open (the graphical interface shows its
+    panels first): the list comes from the contents that were shown."""
+    p = book.path
     if sheet:
         s = book.sheet(sheet)                 # unknown sheet -> GeneListError
     else:

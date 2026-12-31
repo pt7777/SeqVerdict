@@ -46,7 +46,6 @@ HEADER_CLINVAR = ("##fileformat=VCFv4.1\n##fileDate=2026-12-01\n##source=ClinVar
                   "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
 
 GENE_LIST_TEXT = "# comment line\nTESTP\n\ntestp  # duplicate in other case\nTESTM\nNOTAGENE\n"
-GENE_LIST_BOM = "\ufeffTESTP\nTESTM\n"
 
 
 class StageBase(unittest.TestCase):
@@ -316,29 +315,8 @@ class TestManeFolder(StageBase):
 
 
 class TestGeneList(StageBase):
-    """Gene list parsing and validation: comments, blank lines, duplicates, case-insensitive
-    match, BOM, not-found symbols, errors."""
-
-    def test_parse(self):
-        p = self.gene_list(GENE_LIST_TEXT)
-        self.assertEqual(MS.read_gene_list(p), ["TESTP", "testp", "TESTM", "NOTAGENE"])
-        p2 = self.gene_list(GENE_LIST_BOM)
-        self.assertEqual(MS.read_gene_list(p2), ["TESTP", "TESTM"])     # BOM swallowed
-
-    def test_utf16_from_excel(self):
-        # "Unicode Text" of Excel: UTF-16 with a byte order mark and CRLF (0.5.10)
-        for codec, bom in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")):
-            p = self.tmp / f"{codec}.txt"
-            p.write_bytes(bom + "# comment \u00e4\r\nTESTP\r\nTESTM\r\n".encode(codec))
-            self.assertEqual(MS.read_gene_list(p), ["TESTP", "TESTM"], codec)
-
-    def test_too_large_file_error(self):
-        # a VCF or genome chosen by mistake is refused before it is read
-        p = self.tmp / "large.txt"
-        p.write_bytes(b"TESTP\n" * (MS.LIST_MAX_BYTES // 6 + 1))
-        with self.assertRaises(MS.ManeStageError) as cm:
-            MS.read_gene_list(p)
-        self.assertEqual(str(cm.exception), f"gene list is too large (over 1000 kB): {p}")
+    """Gene list of a stage: case-insensitive match, not-found symbols, errors. Reading the
+    file (comments, duplicates, BOM, size) is tested in test_gene_lists.py."""
 
     def test_stage_symbols(self):
         stage = self.stage(gene_list=self.gene_list(GENE_LIST_TEXT))

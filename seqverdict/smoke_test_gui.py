@@ -25,6 +25,8 @@ run, nothing "no DNA model".
 0.5.10 (part_mane): MANE in the download window (two files from the test webserver in one row, "Resume" with one of
 them missing, "Use a file…", "Delete" with the cache), row "Genes (MANE)" with "Gene list…" and "Remove": unusable
 file refused, list without a known gene, hg19, Excel columns after "Rewrite Excel" without a new model request.
+0.5.11 (part_mane): "Gene list…" with an Excel file: sheet and panels in a window, also unusable ones; the file and the
+sheet are remembered, the panels are not; "Other file…", file missing, gene list from the command line.
 
 Start: xvfb-run -a python smoke_test_gui.py
 """
@@ -1029,6 +1031,46 @@ def part_mane(tmp):
     def choose(fpath):
         with mock.patch.object(G.filedialog, 'askopenfilename', lambda **kw: str(fpath)):
             app.gene_button.invoke()
+
+    def panel_window(steps, file_dialog=None):
+        """0.5.11: "Gene list…" with an Excel file: steps(dlg) run while the panel window is open (it waits for
+        its end like in real use). file_dialog = answers of the file dialog in order; without one left, it must not open."""
+        answers_file, seen, failed = list(file_dialog or []), [], []
+        original = app.panel_dialog
+
+        def panel_dialog(*a):
+            dlg = original(*a)
+            seen.append(dlg)
+
+            def run_steps():
+                try:
+                    steps(dlg)
+                except BaseException as x:           # otherwise the window would wait forever
+                    failed.append(x)
+                if not dlg._closed:
+                    dlg.done(None)
+            app.after(20, run_steps)
+            return dlg
+        app.panel_dialog = panel_dialog
+        try:
+            with mock.patch.object(G.filedialog, 'askopenfilename', lambda **kw: str(answers_file.pop(0))):
+                app.gene_button.invoke()
+        finally:
+            del app.panel_dialog
+        if failed:
+            raise failed[0]
+        assert len(seen) == 1 and not answers_file, (len(seen), answers_file)
+        return seen[0]
+
+    def pick(dlg, *rows):
+        """Select rows; returns the text below the table and whether "Use panels" is possible."""
+        dlg.table.selection_set(*[str(r) for r in rows])
+        dlg.update()
+        return dlg.info.cget('text'), dlg.buttons['Use panels'].instate(['!disabled'])
+
+    def sheet_read(dlg):
+        wait_s(app, lambda: dlg.sheet is not None, 'sheet read', 20)
+        return [tuple(str(x) for x in dlg.table.item(k, 'values')) for k in dlg.table.get_children()]
     try:
         step('0.5.10: without MANE: row "not installed (optional)", no gene list possible, columns empty')
         assert val(app, 'mane').startswith('not installed (optional): "Download…" → MANE. '), val(app, 'mane')
@@ -1068,7 +1110,8 @@ def part_mane(tmp):
         close(dlg)
         wait_check('pre-check with MANE')
         assert app.runner.e.mane == str(mane) and app.v['mane']['folder'] == 'mane', app.v['mane']
-        assert val(app, 'mane') == '1.5, no gene list (optional: a text file with one gene symbol per line)', val(app, 'mane')
+        assert val(app, 'mane') == ('1.5, no gene list (optional: a text file with one gene symbol per line, or an Excel '
+                                    'file with gene panels)'), val(app, 'mane')
         assert app.start_button.cget('text') == 'Rewrite Excel' and app.excel_button.instate(['disabled'])
         z, r = run('Excel with MANE')
         assert len(starts) == n_start, 'no llama-server needed'
@@ -1079,7 +1122,7 @@ def part_mane(tmp):
         step('0.5.10: gene list (UTF-16 as from Excel): pre-check, column Gene_List, counts in row and log')
         choose(panel)
         wait_check('pre-check with gene list')
-        assert val(app, 'mane') == f'1.5 with gene list {panel.name}: 3 symbols, 2 in MANE', val(app, 'mane')
+        assert val(app, 'mane') == f'1.5 with gene list {panel.name}: 3 symbols, 2 genes in MANE, 1 not found', val(app, 'mane')
         assert 'Gene list, not in MANE: NOTAGENE' in val(app, 'warning'), val(app, 'warning')
         assert app.gene_remove_button.winfo_manager() and app.excel_button.instate(['disabled'])
         assert 'the current ClinVar and MANE data and gene list' in app.status_text.cget('text')
@@ -1089,22 +1132,25 @@ def part_mane(tmp):
         assert r['Gene list'].endswith(', 3 symbols, 2 genes in MANE, 1 not found'), r
         assert (r['Gene list: in scope'], r['Gene list: outside'], r['Gene list not found']) == (2, 1, 'NOTAGENE'), r
         assert len(starts) == n_start, 'no llama-server needed'
-        assert val(app, 'mane').endswith('3 symbols, 2 in MANE; 2 in scope, 1 outside'), val(app, 'mane')
-        for line in (f'Gene list chosen: {panel} (3 symbols).', f'Gene list {panel.name}: 3 symbols, 2 in MANE.',
+        assert val(app, 'mane').endswith('3 symbols, 2 genes in MANE, 1 not found; 2 in scope, 1 outside'), val(app, 'mane')
+        for line in (f'Gene list chosen: {panel} (3 symbols).',
+                     f'Gene list {panel.name}: 3 symbols, 2 genes in MANE, 1 not found.',
+                     'Gene list mapped: testm -> TESTM (case)',
                      f', MANE 1.5 with gene list {panel.name}, without ClinVar.',
                      f'Gene list {panel.name}: 2 in scope, 1 outside.'):
             assert line in log(), (line, log()[-1500:])
         photo(app, 'mane-2-gene-list')
 
-        step('0.5.10: unusable files are refused, the list stays: Excel file, only comments, far too large')
-        for name, payload, cause in (('panel.xlsx', b'PK\x03\x04\xff\xfe', 'cannot be read'),
+        step('0.5.10: unusable files are refused, the list stays: old Excel format, only comments, far too large')
+        for name, payload, cause in (('panel.xls', b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1' * 9, 'save it as .xlsx'),
                                      ('empty.txt', b'# no gene\n', 'contains no gene symbol'),
                                      ('large.txt', b'TESTP\n' * 200_000, 'is too large')):
             (base / name).write_bytes(payload)
             answers.append(True)
             choose(base / name)
             assert questions[-1][0] == 'Gene list not used' and cause in questions[-1][1], questions[-1]
-            assert 'A gene list is a text file with one gene symbol per line' in questions[-1][1], questions[-1]
+            assert 'A gene list is a text file with one gene symbol per line' in questions[-1][1] and \
+                'An Excel file (.xlsx) with one column per panel' in questions[-1][1], questions[-1]
             assert app.gene_list == str(panel) and app.app_state == 'done', (app.gene_list, app.app_state)
         choose('')                                       # file dialog cancelled
         assert app.gene_list == str(panel) and app.app_state == 'done'
@@ -1135,6 +1181,114 @@ def part_mane(tmp):
         assert G.SettingsFile(prog / 'seqverdict.json').get('gene_list_folder') == str(base)
         assert 'panel' not in (prog / 'seqverdict.json').read_text(encoding='utf-8'), 'the list itself is not remembered'
 
+        step('0.5.11: Excel file with two sheets: choose the sheet, then panels; unusable ones are named')
+        from openpyxl import Workbook
+        lab = base / 'Lab list \xc4.xlsx'
+        wb = Workbook()
+        wb.active.title = 'Overview'
+        for row in (('Gene', 'Lab A'), ('TESTP', 'x')):
+            wb.active.append(row)
+        ws = wb.create_sheet('Panels')
+        for row in (('Gene panels, version 3',), ('Lab A', 'Lab B', None, 'Twice', 'Twice', 'Empty'),
+                    ('TESTP', 'TESTM', 'TESTX', 'TESTY', 'TESTZ'), ('testm', 'TESTS'), (None, 'NOTAGENE')):
+            ws.append(row)
+        wb.save(lab)
+        unnamed = 'Gene list, sheet "Panels": columns without a panel name are not used: C'
+
+        def first_time(dlg):
+            wait_s(app, lambda: dlg.book is not None, 'Excel file read', 20)
+            assert dlg.info.cget('text') == 'Choose the sheet with the gene panels.', dlg.info.cget('text')
+            assert (dlg.sheet_field.get(), dlg.sheet_field.cget('values')) == ('', ('Overview', 'Panels'))
+            assert dlg.file_label.cget('text') == str(lab) and not dlg.table.get_children()
+            dlg.sheet_field.current(1)
+            dlg.sheet_field.event_generate('<<ComboboxSelected>>')
+            assert sheet_read(dlg) == [('Lab A', '2'), ('Lab B', '3'), ('Twice', '1'), ('Twice', '1'), ('Empty', '0')]
+            assert dlg.info.cget('text') == dlg.HINT and dlg.buttons['Use panels'].instate(['disabled'])
+            assert pick(dlg, 0) == (f'Panel "Lab A" chosen: 2 symbols.\n{unnamed}', True)
+            assert dlg.info.cget('style') == 'Warn.TLabel'
+            assert pick(dlg, 2) == ('Panel "Twice" is there twice in sheet "Panels" (columns D, E)', False)
+            assert pick(dlg, 4) == (f'Gene list contains no gene symbol: {lab.name}, sheet "Panels", panel "Empty"', False)
+            dlg.done(True)                               # Return key or double click: nothing happens
+            assert not dlg._closed and pick(dlg) == (dlg.HINT, False)
+            assert pick(dlg, 0, 1) == ('2 panels chosen: 5 symbols (a gene in several panels counts once).\n' + unnamed, True)
+            photo(dlg, 'mane-3-panels')
+            dlg.buttons['Use panels'].invoke()
+        dlg = panel_window(first_time, [lab])
+        assert dlg.result['panels'] == ('Lab A', 'Lab B') and dlg.result['gene_list'].count == 5, dlg.result
+        wait_check('pre-check with panels')
+        label = f'{lab.name}, sheet "Panels", panels "Lab A", "Lab B"'
+        e = app.runner.e
+        assert (e.gene_list, e.panels, e.panel_sheet) == (str(lab), ('Lab A', 'Lab B'), 'Panels'), e
+        assert val(app, 'mane') == f'1.5 with gene list {label}: 5 symbols, 3 genes in MANE, 1 not found', val(app, 'mane')
+        assert unnamed in val(app, 'warning') and 'not in MANE: NOTAGENE' in val(app, 'warning'), val(app, 'warning')
+        z, r = run('Excel with panels')
+        assert [x['Gene_List'] for x in z] == ['in scope', 'in scope', 'outside'], z
+        assert r['Gene list'].startswith(f'{lab.name}, sha256 ') and ', sheet "Panels", panels "Lab A", "Lab B", 5 ' in \
+            r['Gene list'], r
+        assert (r['Gene list mapped'], r['Gene list not found']) == ('testm -> TESTM (case)', 'NOTAGENE'), r
+        assert len(starts) == n_start, 'no llama-server needed'
+        for line in (f'Gene list chosen: {lab}, sheet "Panels", panels "Lab A", "Lab B" (5 symbols).',
+                     f'Gene list {label}: 5 symbols, 3 genes in MANE, 1 not found.',
+                     f', MANE 1.5 with gene list {label}, without ClinVar.',
+                     f'Gene list {label}: 2 in scope, 1 outside.'):
+            assert line in log(), (line, log()[-2000:])
+        photo(app, 'mane-4-panels-chosen')
+
+        step('0.5.11: next time: file and sheet are there right away, no panel; Cancel changes nothing')
+        assert app.file_path.get('gene_list_book') == {'path': str(lab), 'sheet': 'Panels'}
+        assert 'Lab A' not in (prog / 'seqverdict.json').read_text(encoding='utf-8'), 'panels are not remembered'
+
+        def second_time(dlg):
+            assert len(sheet_read(dlg)) == 5 and dlg.sheet_field.get() == 'Panels' and not dlg.table.selection()
+            (base / 'cut.xlsx').write_bytes(lab.read_bytes()[:900])
+            dlg.other_button.invoke()                    # an old Excel file: the message names it, the lab list stays
+            assert 'save it as .xlsx' in dlg.info.cget('text') and dlg.sheet is not None, dlg.info.cget('text')
+            dlg.other_button.invoke()                    # a damaged one
+            wait_s(app, lambda: 'cannot be read' in dlg.info.cget('text'), 'damaged file', 20)
+            assert dlg.info.cget('style') == 'Error.TLabel' and not dlg.table.get_children()
+            dlg.other_button.invoke()                    # the lab list again: another file, so no sheet is preselected
+            wait_s(app, lambda: dlg.book is not None, 'Excel file read again', 20)
+            assert dlg.sheet_field.get() == ''
+            dlg.buttons['Cancel'].invoke()
+        dlg = panel_window(second_time, [base / 'panel.xls', base / 'cut.xlsx', lab])
+        assert dlg.result is None and app.app_state == 'done' and app.gene_panels == ('Lab A', 'Lab B')
+
+        step('0.5.11: one panel with Return; "Other file…" with a text list; the Excel file stays remembered')
+
+        def one_panel(dlg):
+            sheet_read(dlg)
+            pick(dlg, 1)
+            dlg.focus_force()
+            dlg.event_generate('<Return>')
+        panel_window(one_panel)
+        wait_check('pre-check with one panel')
+        assert app.gene_label == f'{lab.name}, sheet "Panels", panel "Lab B"' and app.v['mane']['found'] == 2
+        panel_window(lambda dlg: dlg.other_button.invoke(), [panel])
+        wait_check('pre-check with the text list')
+        assert (app.gene_list, app.gene_panels, app.gene_sheet, app.gene_label) == (str(panel), (), '', panel.name)
+        assert app.runner.e.panels == () and app.file_path.get('gene_list_book')['path'] == str(lab)
+        dlg = app.panel_dialog(lab, 'Panels')            # closed before the file is read: the result is ignored
+        dlg.done(None)
+        nr = app._nr
+        app.order(lambda: None, lambda x: None, None)
+        wait_s(app, lambda: nr + 1 not in app._callbacks, 'worker finished', 20)
+        lab.rename(base / 'moved.xlsx')
+        choose('')                                       # file dialog again, cancelled
+        assert f'Excel file with the gene panels not found: {lab}' in log() and app.gene_list == str(panel)
+        (base / 'moved.xlsx').rename(lab)
+
+        step('0.5.11: gene list from the command line; an unusable one ends --autostart without a question')
+        app.arguments('', str(lab), ['Lab A'], 'Panels')
+        wait_check('pre-check with the panel of the command line')
+        assert app.runner.e.panels == ('Lab A',) and val(app, 'mane').endswith(
+            'panel "Lab A": 2 symbols, 2 genes in MANE')
+        ended, app.autostart, app._autostart_end = [], True, lambda ok, text: ended.append((ok, text))
+        app.arguments(str(vcf), str(lab), ['Lab C'], 'Panels')
+        assert ended == [(False, 'Gene list: sheet "Panels" has no panel "Lab C" (panels: "Lab A", "Lab B", "Twice", '
+                                 '"Twice", "Empty")')] and app.app_state == 'ready', (ended, app.app_state)
+        app.autostart = False
+        del app._autostart_end
+
         step('0.5.10: "Delete": files, cache and folder gone, the gene list too; then "Use a file…"')
         dlg, state_info, button, delete_button = open_dialog()
         assert list((mane / 'cache').iterdir()), 'cache of the runs'
@@ -1145,7 +1299,8 @@ def part_mane(tmp):
         assert '"Use a file…" brings them back.' in questions[-1][1], questions[-1]
         answers.append(True)
         delete_button.invoke()
-        assert not any(mane.iterdir()) and app.mane is None and app.gene_list == '', list(mane.iterdir())
+        assert not any(mane.iterdir()) and app.mane is None and app.gene_list == '' and app.gene_panels == (), \
+            list(mane.iterdir())
         assert state_info.cget('text') == 'not installed' and 'files deleted from' in dlg.text.cget('text')
         assert 'Gene list removed: it needs the MANE data.' in log() and app.gene_button.instate(['disabled'])
         dl = base / 'Downloads'
@@ -1155,7 +1310,7 @@ def part_mane(tmp):
         wait_s(app, lambda: 'Still missing' in dlg.text.cget('text'), 'first file taken', 20)
         assert f'Still missing: {M.GFF_NAME}. ' in dlg.text.cget('text') and app.mane is None, dlg.text.cget('text')
         assert dlg.text.cget('style') == 'Warn.TLabel' and str(button.cget('text')) == 'Resume'
-        photo(dlg, 'mane-3-one-file')
+        photo(dlg, 'mane-5-one-file')
         (dl / M.GFF_NAME).write_bytes(files_list[M.GFF_NAME])
         dlg.choose_file(str(dl / M.GFF_NAME))
         wait_s(app, lambda: state_info.cget('text') == 'installed', 'second file taken', 20)
@@ -1163,6 +1318,15 @@ def part_mane(tmp):
         close(dlg)
         wait_check('pre-check after "Use a file…"')
         assert app.runner.e.mane == str(mane) and app.gene_button.instate(['!disabled'])
+
+        step('0.5.11: closing the window during the pre-check (up to 0.5.10 it stayed open for good)')
+        app.choose_vcf(vcf)
+        assert app.app_state == 'check'
+        app.close_window()
+        try:
+            assert not app.winfo_exists(), 'window still there'
+        except tk.TclError:                          # destroyed
+            pass
         assert not answers and not tk_error, (answers, tk_error)
     finally:
         p.stop()
