@@ -58,7 +58,7 @@ def _rnd(n, seed):
 #   exon1 2001-2500
 #   intron        2501-2700
 #   exon2 2701-3200 (CDS starts at 3001: 5'UTR ... on minus strand, i.e. genomic 3001+ is 5' of CDS)
-SEQ_LEN = 9500
+SEQ_LEN = 15000
 
 
 def _build_seq():
@@ -153,11 +153,19 @@ class ManeFixture:
     )
     # one exon without 5'UTR (c.1 = 8901 = first transcript base, T before it),
     # 49 residues, stop codon c.148_150 = 9048-9050, 3'UTR CCA TAA CCC...: one
-    # more codon, then the next stop
+    # more codon, then the next stop. In the other two frames of the 3'UTR the
+    # next stops are TGA (c.*11_*13) and TAG (c.*18_*20)
     ENDPLUS = dict(
         chrom="chr1", strand="+",
         tx=(8901, 9200), exons=[(8901, 9200)],
         cds=(8901, 9050),
+    )
+    # no UTR at all: the transcript ends with the stop codon, c.148_150 = 14948-14950; more than
+    # 5000 bases behind the others, so it is not listed as their downstream gene
+    NOUTR = dict(
+        chrom="chr1", strand="+",
+        tx=(14801, 14950), exons=[(14801, 14950)],
+        cds=(14801, 14950),
     )
 
     def __init__(self, tmp: Path):
@@ -179,9 +187,10 @@ class ManeFixture:
             ("splitplus", self.SPLITPLUS, "ENST00000000005.1", "NM_000005.1", "TESTY"),
             ("splitminus", self.SPLITMINUS, "ENST00000000006.1", "NM_000006.1", "TESTZ"),
             ("endplus", self.ENDPLUS, "ENST00000000007.1", "NM_000007.1", "TESTE"),
+            ("noutr", self.NOUTR, "ENST00000000008.1", "NM_000008.1", "TESTW"),
         ):
             n_gene = {"plus": 1, "minus": 2, "stopplus": 3, "stopminus": 4,
-                      "splitplus": 5, "splitminus": 6, "endplus": 7}[tag]
+                      "splitplus": 5, "splitminus": 6, "endplus": 7, "noutr": 8}[tag]
             gid = "ENSG%011d.1" % n_gene
             summ.append("\t".join([
                 "GeneID:%d" % n_gene, gid,
@@ -270,10 +279,15 @@ class ManeFixture:
         fill_cds(self.SPLITMINUS, "TESTZ")
         _set(seq, 8201, _revcomp("TCAG"))
         _set(seq, 8549, _revcomp("C"))
-        # ENDPLUS: 3'UTR = one codon, then a stop
+        # ENDPLUS: 3'UTR = one codon, then a stop; one stop in each of the other frames
         fill_cds(self.ENDPLUS, "TESTE")
         _set(seq, 8900, "T")
-        _set(seq, 9051, "CCATAA" + "C" * 144)
+        _set(seq, 9051, "CCATAACCCCTGACCCCTAG" + "C" * 130)
+        # NOUTR: codon 49 = GAG as in ENDPLUS, then the stop codon; C behind the transcript, so
+        # that no deletion is shifted out of it
+        fill_cds(self.NOUTR, "TESTW")
+        _set(seq, 14945, "GAG")
+        _set(seq, 14951, "C")
         return seq
 
     def _cds_of(self, d, tag):
@@ -281,7 +295,7 @@ class ManeFixture:
         n = self.cds_len(d)
         body_n = n - 6 - (n % 3)  # ATG + stop + padding so len(body) is a multiple of 3
         seeds = {"TESTP": 101, "TESTM": 202, "TESTS": 303, "TESTX": 404,
-                 "TESTY": 505, "TESTZ": 606, "TESTE": 707}
+                 "TESTY": 505, "TESTZ": 606, "TESTE": 707, "TESTW": 808}
         body = _rnd(body_n, seeds[tag])
         # make sure no internal stop codons
         codons = [body[i:i + 3] for i in range(0, len(body), 3)]
@@ -526,6 +540,56 @@ class TestStopAndStartCodon(TManeBase):
             self.assertEqual(a.consequence[0], "stop_lost")
             self.assertEqual((a.hgvsc, a.hgvsp), (hgvsc, hgvsp))
 
+    def test_frameshift_in_stop_codon(self):
+        # c.145_150 = GAG TAA, 3'UTR CCATAACCCCTGACCCCTAG: the stop is gone and the protein goes on
+        # in another frame: an extension (VEP: p.Ter50= or p.Ter50delinsSerTer)
+        for pos, ref, alt, hgvsc, hgvsp, aa in (
+                (9047, "GT", "G", "c.148del", "p.Ter50AsnextTer4", "*/X"),        # AAC CAT AAC CCC TGA
+                (9048, "TAA", "T", "c.149_150del", "p.Ter50SerextTer6", "*/X"),   # TCC ATA ACC CCT GAC CCC TAG
+                (9048, "T", "TC", "c.148_149insC", "p.Ter50SerextTer7", "*/SX"),  # TCA ACC ATA ACC ... TAG
+                (9048, "T", "TCC", "c.148_149insCC", "p.Ter50SerextTer5", "*/SX"),    # TCC AAC CAT AAC CCC TGA
+                (9049, "A", "ACC", "c.149_150insCC", "p.Ter50TyrextTer5", "*/YX"),    # TAC CAC CAT AAC CCC TGA
+                (9049, "A", "CC", "c.149delinsCC", "p.Ter50SerextTer7", "*/SX")):     # TCC ACC ATA ACC ... TAG
+            a = self._hit(self.ann("chr1", pos, ref, alt), "ENST00000000007.1")
+            self.assertEqual((a.hgvsc, a.hgvsp, a.amino_acids), (hgvsc, hgvsp, aa))
+            self.assertEqual(a.consequence, ["stop_lost"])
+            self.assertEqual((a.protein_start, a.protein_end), (50, 50))
+        # minus strand: AA|G GGG ..., no stop up to the end of the transcript
+        a = self._hit(self.ann("chr1", 5802, "TA", "T"), self.ENST_M)
+        self.assertEqual((a.hgvsc, a.hgvsp), ("c.400del", "p.Ter134LysextTer?"))
+        self.assertEqual(a.consequence, ["stop_lost", "splice_region_variant"])
+
+    def test_frameshift_that_keeps_the_stop_codon(self):
+        # still a stop at the same place, the protein is unchanged. Terms as in VEP: with an incomplete
+        # codon behind the stop it considers the insertion length and misses the retained stop
+        for pos, ref, alt, hgvsc, consequence in (
+                (9049, "A", "AG", "c.149_150insG", ["stop_retained_variant"]),              # TAG A
+                (9048, "T", "TA", "c.150dup", ["stop_retained_variant"]),                   # TAA A
+                (9049, "A", "AGCCC", "c.149_150insGCCC", ["inframe_insertion", "coding_sequence_variant"]),
+                # TAA TA: shifted 3' behind the last base of the stop codon
+                (9049, "A", "AAT", "c.150_*1insTA", ["stop_retained_variant"])):
+            a = self._hit(self.ann("chr1", pos, ref, alt), "ENST00000000007.1")
+            self.assertEqual((a.hgvsc, a.hgvsp), (hgvsc, "p.Ter50="))
+            self.assertEqual(a.consequence, consequence)
+
+    def test_frameshift_from_the_codons_before_into_the_stop_codon(self):
+        # GA|A ACC ATA ...: codon 49 is still Glu, the first change is at the stop codon
+        a = self._hit(self.ann("chr1", 9046, "AGT", "A"), "ENST00000000007.1")
+        self.assertEqual((a.hgvsc, a.hgvsp), ("c.147_148del", "p.Ter50ThrextTer6"))
+        # 13 bases less: the TGA of the 3'UTR moves to codon 50, but codons 46 to 49 are new,
+        # GAC CAT AAC CCC TGA (VEP: p.Val46_Ter50delinsTer)
+        a = self._hit(self.ann("chr1", 9036, "GTGCACGTAGAGTA", "G"), "ENST00000000007.1")
+        self.assertEqual((a.hgvsc, a.hgvsp), ("c.137_149del", "p.Val46AspfsTer5"))
+
+    def test_frameshift_at_the_end_of_a_transcript_without_utr(self):
+        # the last codon is incomplete: an unknown residue, not a stop (VEP: p.Ter50=, p.Glu49Ter)
+        for pos, ref, alt, hgvsc, hgvsp in (
+                (14947, "GT", "G", "c.148del", "p.Ter50XaaextTer?"),
+                (14946, "AGTAA", "A", "c.147_150del", "p.Glu49XaafsTer?"),
+                (14948, "T", "TC", "c.148_149insC", "p.Ter50SerextTer?")):
+            a = self._hit(self.ann("chr1", pos, ref, alt), "ENST00000000008.1")
+            self.assertEqual((a.hgvsc, a.hgvsp), (hgvsc, hgvsp))
+
     def test_frameshift_without_new_stop(self):
         # c.398del: no stop up to the end of the transcript -> fsTer?
         a = self._hit(self.ann("chr1", 5804, "AC", "A"), self.ENST_M)
@@ -666,7 +730,7 @@ class TestManeDB(TManeBase):
     """ManeDB.load on the synthetic mini GFF."""
 
     def test_db_loads_both_transcripts(self):
-        self.assertEqual(len(self.fx.db.transcripts), 7)
+        self.assertEqual(len(self.fx.db.transcripts), 8)
         self.assertEqual(self.tplus.enst, "ENST00000000001.1")
         self.assertEqual(self.tminus.enst, "ENST00000000002.1")
 
@@ -693,7 +757,7 @@ class TestManeDB(TManeBase):
     def test_cache_roundtrip(self):
         """Second load uses the pickle cache and yields the same data."""
         db2 = M.ManeDB.load(self.fx.mane_dir, self.fx.cache_dir)
-        self.assertEqual(len(db2.transcripts), 7)
+        self.assertEqual(len(db2.transcripts), 8)
         t = db2.get("ENST00000000001")
         self.assertEqual(t.gene, "TESTP")
         self.assertEqual([(e.start, e.end) for e in t.exons],

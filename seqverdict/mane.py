@@ -16,6 +16,8 @@ Deliberate differences, where VEP's notation is not HGVS:
   to_genome also reads c.*-N, but c.*N is always 3'UTR base N;
 - start_lost over several codons: p.Met1?, VEP p.Met1_?2;
 - insertion right before the stop codon: p.Xaa9_Ter10insYaa, VEP gives no p.;
+- frame shift in the stop codon: p.Ter10GlnextTer5 as for every other stop loss, VEP p.Ter10=
+  or p.Ter10delinsGlnTer; a codon cut off by the end of the transcript is Xaa, VEP Ter;
 - protein dup and the 3' rule also at the last residue.
 
 Pure Python >= 3.12, no dependencies outside the standard library.
@@ -1138,12 +1140,14 @@ def _overlaps_stop_codon_cdna(t: Transcript, cdna_s, cdna_e) -> bool:
     return _overlap(cdna_s, cdna_e, t.cdna_coding_end - 2, t.cdna_coding_end)
 
 
-def _overlaps_stop_codon_cil(t: Transcript, var: _Variant, shift: int) -> bool:
-    """_overlaps_stop_codon_cil: stop codon overlap considering insertion length."""
+def _overlaps_stop_codon(t: Transcript, var: _Variant, cil: bool) -> bool:
+    """VEP _overlaps_stop_codon and, with cil (consider insertion length), _overlaps_stop_codon_cil.
+    Without cil an insertion (start = end + 1) counts when it lies between two bases of the stop
+    codon."""
     if t.cds_start is None:
         return False
     v_start, v_end = var.start, var.end
-    if var.is_insertion:
+    if var.is_insertion and cil:
         ins_len = len(var.alt)
         if t.strand == 1:
             v_start = v_start + ins_len
@@ -1666,9 +1670,10 @@ def _ref_eq_alt_sequence(t: Transcript, var: _Variant, fetch, shift: int,
     return False
 
 
-def _ins_del_stop_altered(t: Transcript, var: _Variant, fetch, shift: int) -> bool:
-    """VEP _ins_del_stop_altered (with stop-codon overlap check)."""
-    if not _overlaps_stop_codon_cil(t, var, shift):
+def _ins_del_stop_altered(t: Transcript, var: _Variant, fetch, shift: int, cil: bool = False) -> bool:
+    """VEP _ins_del_stop_altered (for stop_lost) and, with cil, _ins_del_stop_altered_cil (for
+    stop_retained_variant), with stop-codon overlap check."""
+    if not _overlaps_stop_codon(t, var, cil):
         return False
     cdna_s, cdna_e = _cdna_coords(t, var, shift)
     if cdna_s is None or cdna_e is None:
@@ -1737,8 +1742,6 @@ def _p_clip_alleles(ref: str, alt: str, start: int, end: int):
     while ref and alt and ref[0] == alt[0]:
         # VEP _clip_alleles: "stop re-created by variant - no protein change"
         # (numbering p, ref AND alt start with '*') -> type '=' immediately
-        # (p.Ter212= for a stop_lost del whose alt codon still reads
-        # a stop after the partial-codon 'X' normalization)
         if ref[0] == "*" and alt[0] == "*":
             return (ref, alt, start, end, "=", preseq)
         preseq += ref[0]
@@ -1922,30 +1925,34 @@ def _build_hgvsp(t: Transcript, var: _Variant, fetch, shift: int,
         return ("", None, None, amino_acids)
 
     # VEP _get_hgvs_protein_type calls the frameshift() predicate directly
-    # (NOT the consequence list): partial_codon / stop_retained guard, cds
-    # coords defined, ref_pep not starting with '*', and
+    # (NOT the consequence list): partial_codon guard, cds coords defined and
     # abs(allele_len - var_len) % 3 — all evaluated on the coordinates the
     # HGVS shift path settled on (a deletion spanning an exon/intron
     # boundary shifts fully into the exon). Consequence tiering may
     # suppress frameshift_variant there while the HGVS type stays 'fs'
     # (see the exon/intron-spanning deletion), and delins cases only fire the predicate, not the
     # consequence.
+    # Not as in VEP: its predicate leaves out a variant that hits only the stop
+    # codon and every stop_retained_variant. VEP then reads the incomplete codon
+    # behind the variant as a stop (p.Ter212=, p.Ter310delinsLeuTer) although the
+    # protein goes on. Here _get_fs_peptides reads the altered sequence for them
+    # too, unless only the stop codon is hit and still is a stop (p.Ter50=).
     if shift and tl_s2 is not None and tl_e2 is not None:
         fs_var = _shifted_variant(var, shift, t.strand)
     else:
         fs_var = var
     fs_direct = False
-    if not _partial_codon(t, fetch, tl_s) and \
-       "stop_retained_variant" not in consequence:
+    ref_window = (ref_pep or "").lstrip("-")
+    stop_kept = not ref_window.strip("*") and (
+        "stop_retained_variant" in consequence or bool(ref_window) and (alt_pep or "").startswith("*"))
+    if not _partial_codon(t, fetch, tl_s) and not stop_kept:
         cdna_fs_s, cdna_fs_e = _cdna_coords(t, fs_var, 0)
         cds_fs_s = _to_cds_coord(t, cdna_fs_s) if cdna_fs_s is not None else None
         cds_fs_e = _to_cds_coord(t, cdna_fs_e) if cdna_fs_e is not None else None
         if cds_fs_s is not None and cds_fs_e is not None:
             var_len = 0 if fs_var.is_insertion else (cds_fs_e - cds_fs_s + 1)
             allele_len = 0 if not fs_var.alt else len(fs_var.alt)
-            ref_pep_fs = (ref_pep or "").lstrip("-")
-            if not ref_pep_fs.startswith("*") and \
-               abs(allele_len - var_len) % 3 != 0:
+            if abs(allele_len - var_len) % 3 != 0:
                 fs_direct = True
     frameshift = fs_direct or "frameshift_variant" in consequence
 
@@ -2076,7 +2083,7 @@ def _get_fs_peptides(t: Transcript, var: _Variant, fetch, shift: int,
         a = get(codon, "X")
         r = ref_upper[start - 1]
         if r == "*" and a == "*":
-            return (orig_ref[:1], orig_alt[:1], start, start)  # '=' case
+            return (r, a, start, start)  # '=' case
         if r != a:
             break
         start += 1
@@ -2111,11 +2118,12 @@ def _format_hgvsp(t: Transcript, var: _Variant, fetch, shift: int, ptype: str,
         aa = ref[:1] or _ref_peptide_full(t, fetch)[start - 1:start]
         return f"p.{seq3(aa)}{start}?"
     # '=' cases — VEP compares the NORMALIZED peptides: _get_hgvs_protein_type
-    # does s/\*/X/ on both, and _get_hgvs_peptides converts X->Ter, so '*' and
-    # 'X' peptides end up equal (ref '*' alt 'X' -> p.Ter212=)
+    # does s/\*/X/ on both, and _get_hgvs_peptides converts X->Ter
     if ptype == "=" or (ref3 == alt3 and ptype not in ("fs", "ins")):
         return f"p.{seq3(orig_ref).replace('Xaa', 'Ter')}{tl_s}=" if orig_ref else ""
     if ptype == "fs":
+        # a codon cut off by the end of the transcript (no 3'UTR) is unknown, not a stop
+        alt3 = seq3(alt)
         if alt3 == "Ter":
             return f"p.{ref3}{start}Ter"
         if ref3 == "Ter":
@@ -2542,8 +2550,8 @@ def _add_coding_terms(t: Transcript, var: _Variant, fetch, shift: int,
                                              ref_pep, alt_pep, ref_peptide_full)
     elif not partial_codon and not stop_lost:
         stop_retained = (increase or decrease) and \
-            _overlaps_stop_codon_cil(t, var, shift) and \
-            not _ins_del_stop_altered(t, var, fetch, shift)
+            _overlaps_stop_codon(t, var, cil=True) and \
+            not _ins_del_stop_altered(t, var, fetch, shift, cil=True)
     # VEP frameshift is suppressed ONLY by stop_retained (not stop_lost —
     # VEP reports frameshift+stop_lost together)
     if stop_retained:

@@ -143,6 +143,10 @@ With the MANE data, the `MANE_…` columns of the Excel file show the gene, tran
 HGVS c. and p. notation on MANE transcripts. This works for GRCh38 only. The data are two files (11.5 MB in total) of
 [MANE release 1.5](https://ftp.ncbi.nlm.nih.gov/refseq/MANE/MANE_human/release_1.5) in `mane/`.
 
+Terms and notation follow Ensembl VEP, with a few differences where VEP's notation is not HGVS. From version 0.5.11, for
+example, a frame shift in the stop codon is written as an extension (`p.Ter212GluextTer6`), because the protein gets longer;
+VEP writes `p.Ter212=`. The top of `mane.py` lists all differences.
+
 A gene list is a text file with one gene symbol per line. The column `Gene_List` then shows `in scope` for variants in an
 exon of a listed gene, with each exon widened by 50 bases on both sides. Variants elsewhere are
 `in scope (known position)` if ClinVar links them to a listed gene with a (likely) pathogenic or a comparable somatic
@@ -245,8 +249,9 @@ are present, `python seqverdict/make_testdata.py create` first builds test VCF f
 Otherwise, tests that require those files or other large test data are skipped.
 
 `test_mane.py` covers `mane.py`, which annotates variants on MANE transcripts (consequence, HGVS c. and p. notation)
-following the rules of Ensembl VEP. `test_mane_stage.py` covers the Excel columns and the gene list built on it. Without
-the two MANE files in `mane/` or without `genome/hg38.2bit`, both run on synthetic data only.
+following the rules of Ensembl VEP, apart from the differences named above. `test_mane_stage.py` covers the Excel columns
+and the gene list built on it. Without the two MANE files in `mane/` or without `genome/hg38.2bit`, both run on synthetic
+data only.
 
 ## License
 
