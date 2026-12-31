@@ -1086,7 +1086,7 @@ def part_mane(tmp):
         z, r = run('Excel with gene list')
         assert [x['Gene_List'] for x in z] == ['in scope', 'in scope', 'outside'], z
         assert r['Gene list'].startswith(f'{panel.name}, sha256 '), r
-        assert r['Gene list'].endswith(', 3 symbols, 2 in MANE'), r
+        assert r['Gene list'].endswith(', 3 symbols, 2 genes in MANE, 1 not found'), r
         assert (r['Gene list: in scope'], r['Gene list: outside'], r['Gene list not found']) == (2, 1, 'NOTAGENE'), r
         assert len(starts) == n_start, 'no llama-server needed'
         assert val(app, 'mane').endswith('3 symbols, 2 in MANE; 2 in scope, 1 outside'), val(app, 'mane')
@@ -1114,7 +1114,7 @@ def part_mane(tmp):
         foreign.write_text('NOTAGENE\nNOTAGENE2\n', encoding='utf-8')
         choose(foreign)
         wait_check('pre-check with unknown genes', 'err')
-        assert app.status_text.cget('text') == ('Pre-check: no symbol of the gene list was found in MANE: NOTAGENE, '
+        assert app.status_text.cget('text') == ('Pre-check: no symbol of the gene list was found in MANE: NOTAGENE; '
                                                 'NOTAGENE2'), app.status_text.cget('text')
         assert app.start_button.instate(['disabled']) and app.gene_remove_button.instate(['!disabled'])
         app.gene_remove_button.invoke()

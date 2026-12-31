@@ -826,7 +826,9 @@ class Settings:
     clinvar: str = ""                    # path to the ClinVar index, empty = without pre-stage
     clinvar_decides: bool = True     # skip the model for ClinVar-unambiguous alleles (control run never)
     mane: str = ""                       # path to the MANE folder, empty = without the MANE columns
-    gene_list: str = ""                # path to the gene list file, empty = without the Gene_List column
+    gene_list: str = ""                  # path to the gene list file (text list or Excel), no Gene_List column if empty
+    panels: tuple = ()                   # panel names for an Excel gene list, in the order given
+    panel_sheet: str = ""               # sheet name for an Excel gene list, empty = the only sheet
     gene_pad: int = 50                   # bases each exon of a listed gene is widened by
 
 
@@ -865,7 +867,9 @@ def _clinvar_index_for(runner):
 def _mane_stage_for(runner, v=None):
     """Open the MANE stage (database, genome, gene list) of this run for one pass; None if
     no MANE folder is set. Each pass (pre-check, run, Excel) opens and closes its own stage;
-    the gene list is validated here (CoreError), the pre-check does not annotate."""
+    the gene list is validated here (CoreError), the pre-check does not annotate. A gene
+    list opened once (runner.gene_list_object, an Excel file read at the pre-check) is
+    reused, so a file that changes or disappears later cannot change the result."""
     if not runner.e.mane:
         if runner.e.gene_list:
             raise CoreError("gene list without MANE data: --mane is not set")
@@ -873,7 +877,8 @@ def _mane_stage_for(runner, v=None):
     import mane_stage
     try:
         return mane_stage.open_stage(runner.e.mane, runner.folder, v["assembly"] if v else None,
-                                     gene_list=runner.e.gene_list, gene_pad=runner.e.gene_pad)
+                                     gene_list=runner.gene_list_object(),
+                                     gene_pad=runner.e.gene_pad)
     except mane_stage.ManeStageError as ex:
         raise CoreError(str(ex)) from None
 
@@ -895,6 +900,7 @@ class Run:
         self.base = output_base(e)
         self.v = None
         self._sha = None                # sha256 of the VCF (for the progress file), see vcf_sha256()
+        self._gene_list_object = None  # gene list opened once (Excel file), set by gene_list_object()
         self.pause = 2.0                # seconds between retries (× attempt)
         self.build_fallback = ""          # build text if /props gives none
         self.new_key = None      # GUI: set() per click on Start, collects over the fallback graphics card -> CPU
@@ -933,7 +939,8 @@ class Run:
              "columns_list": header.columns_list, "meta": header.meta, "warnings": [],
              "clinvar": {"file_path": "", "version": "", "status": {}, "classes": {}, "skipped": 0},
              "mane": {"folder": "", "gff_sha": "", "list_name": "", "list_sha": "", "symbols": 0,
-                      "found": 0, "not_found": [], "status": {}, "gene_list": {}}}
+                      "found": 0, "not_found": [], "status": {}, "gene_list": {},
+                      "label": "", "mapped": [], "names": ""}}
         cv_module = None
         if e.clinvar:
             import clinvar_stage as cv_module       # only inside the function (no circle import, rule 11)
@@ -953,14 +960,18 @@ class Run:
             if mane is not None:
                 v["mane"]["folder"] = mane.mane_dir.name
                 v["mane"]["gff_sha"] = mane.gff_sha[:12]
+                v["warnings"].extend(mane.notes)
                 if mane.symbols:
                     v["mane"]["list_name"] = Path(e.gene_list).name
                     v["mane"]["list_sha"] = mane.list_sha
                     v["mane"]["symbols"] = len(mane.symbols)
                     v["mane"]["found"] = len(mane.found)
                     v["mane"]["not_found"] = list(mane.not_found)
+                    v["mane"]["label"] = mane.label
+                    v["mane"]["mapped"] = list(mane.mapped)
+                    v["mane"]["names"] = mane.names
                     if mane.not_found:
-                        v["warnings"].append("Gene list, not in MANE: " + ", ".join(mane.not_found))
+                        v["warnings"].append("Gene list, not in MANE: " + "; ".join(mane.not_found))
             if mane is not None and assembly == "hg19":
                 # with a gene list the region was not checked either (it never is on hg19)
                 if mane.symbols:
@@ -1022,6 +1033,21 @@ class Run:
         if fresh or self._sha is None:
             self._sha = file_sha256(self.e.vcf)
         return self._sha
+
+    def gene_list_object(self):
+        """The gene list of this run, read once: a gene_lists.GeneList (an Excel file or a
+        text list), or "" without one. The pre-check opens the file, later passes reuse the
+        object, so a file that changes, is moved or is locked later cannot break the run."""
+        if not self.e.gene_list:
+            return ""
+        if self._gene_list_object is None:
+            import gene_lists
+            try:
+                self._gene_list_object = gene_lists.load(self.e.gene_list, panels=self.e.panels,
+                                                        sheet=self.e.panel_sheet)
+            except gene_lists.GeneListError as ex:
+                raise CoreError(str(ex)) from None
+        return self._gene_list_object
 
     def progress(self, model_path) -> dict:
         """What a start with this model would take over from the progress file (after precheck_result(), without server):
@@ -1426,8 +1452,10 @@ def write_excel(runner: Run, results: dict, new_key=None) -> Path:
     if not e.gene_list:
         gene_list_value = "not used"
     else:
-        gene_list_value = (f"{m['list_name']}, sha256 {m['list_sha']}, {m['symbols']} symbols, "
-                           f"{m['found']} in MANE")
+        # the label starts with the file name; the sheet and the panels follow after the sha256
+        sheet_and_panels = m["label"][len(m["list_name"]):]
+        gene_list_value = (f"{m['list_name']}, sha256 {m['list_sha']}{sheet_and_panels}, {m['symbols']} symbols, "
+                           f"{m['found']} genes in MANE, {len(m['not_found'])} not found")
     # the MANE block stands directly after the ClinVar rows ("ClinVar license" is their
     # last row), so it does not interrupt them
     mane_rows = [
@@ -1438,7 +1466,10 @@ def write_excel(runner: Run, results: dict, new_key=None) -> Path:
                                     "values as \"-\""),
         *[(f"MANE status: {s}", n) for s, n in sorted(m["status"].items())],
         ("Gene list", gene_list_value),
-        *([("Gene list not found", ", ".join(m["not_found"]))] if m["not_found"] else []),
+        *([("Gene list not found", "; ".join(m["not_found"]))] if m["not_found"] else []),
+        *([("Gene list mapped", "; ".join(m["mapped"]))] if m["mapped"] else []),
+        *([("Gene list names", f"MANE v1.5 symbols; previous and newer symbols from {m['names']}")]
+           if m["names"] else []),
         ("Gene list scope", f"Gene_List = in scope when any base of the normalized allele lies in an exon of a "
                             f"listed gene, widened by {e.gene_pad} bp on each side; in scope (known position) "
                             f"when ClinVar assigns a pathogenic/Likely pathogenic germline classification, an "
@@ -1556,7 +1587,12 @@ def main(argv=None) -> int:
     ap.add_argument("--mane", default="", metavar="PATH",
                     help="MANE folder (path to the GFF/summary or auto = <program>/mane)")
     ap.add_argument("--gene-list", default="", metavar="FILE",
-                    help="gene list file: one symbol per line (empty lines and # comments allowed)")
+                    help="gene list file: a text file with one symbol per line (empty lines and # comments "
+                         "allowed) or an Excel file with panels (then name a panel with --panel)")
+    ap.add_argument("--panel", action="append", default=[], metavar="NAME",
+                    help="panel of an Excel gene list (repeatable; a gene in several panels counts once)")
+    ap.add_argument("--panel-sheet", default="", metavar="NAME",
+                    help="sheet of an Excel gene list (only needed with several sheets)")
     ap.add_argument("--gene-pad", type=int, default=50, metavar="N",
                     help="bases each exon of a listed gene is widened by (default 50, ≥ 0)")
     a = ap.parse_args(argv)
@@ -1564,6 +1600,8 @@ def main(argv=None) -> int:
         ap.error("--window must be ≥ 1")
     if a.gene_pad < 0:
         ap.error("--gene-pad must be ≥ 0")
+    if (a.panel or a.panel_sheet) and not a.gene_list:
+        ap.error("--panel and --panel-sheet need --gene-list")
 
     def show(d):
         p = "" if d["p"] is None else f" P={d['p']:.3f}"
@@ -1604,7 +1642,8 @@ def main(argv=None) -> int:
                           device=a.device or (("GPU" if a.gpu else "CPU") if a.llama_server else "unknown"),
                           name_suffix=model_stem(a.model_file), clinvar=clinvar_path,
                           clinvar_decides=not a.clinvar_display_only, mane=mane_path,
-                          gene_list=a.gene_list, gene_pad=a.gene_pad)
+                          gene_list=a.gene_list, panels=tuple(a.panel), panel_sheet=a.panel_sheet,
+                          gene_pad=a.gene_pad)
         runner = Run(e, progress_cb=show)
         v = runner.precheck_result()
         print(f"Genome {v['assembly']} ({v['genome_reason']}); {v['lines']} lines, {v['allele']} alleles, "
@@ -1619,9 +1658,14 @@ def main(argv=None) -> int:
         m = v["mane"]
         if e.mane and v["assembly"] != "hg19":
             if m["symbols"]:
-                not_found_text = (f" (not found: {', '.join(m['not_found'])})" if m["not_found"] else "")
-                print(f"MANE v1.5 from {m['folder']}; gene list {m['list_name']}: "
-                      f"{m['symbols']} symbols, {m['found']} in MANE{not_found_text}", flush=True)
+                if m["not_found"]:
+                    not_found_text = f", {len(m['not_found'])} not found ({'; '.join(m['not_found'])})"
+                else:
+                    not_found_text = ", 0 not found"
+                print(f"MANE v1.5 from {m['folder']}; gene list {m['label']}: "
+                      f"{m['symbols']} symbols, {m['found']} genes in MANE{not_found_text}", flush=True)
+                if m["mapped"]:
+                    print("Gene list mapped: " + "; ".join(m["mapped"]), flush=True)
             else:
                 print(f"MANE v1.5 from {m['folder']}", flush=True)
         elif e.mane:

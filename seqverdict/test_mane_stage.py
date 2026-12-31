@@ -15,7 +15,7 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -354,7 +354,7 @@ class TestGeneList(StageBase):
     def test_no_symbol_found_error(self):
         with self.assertRaises(MS.ManeStageError) as cm:
             self.stage(gene_list=self.gene_list("NOTAGENE\nNOTAGENE2\n"))
-        self.assertEqual(str(cm.exception), "no symbol of the gene list was found in MANE: NOTAGENE, NOTAGENE2")
+        self.assertEqual(str(cm.exception), "no symbol of the gene list was found in MANE: NOTAGENE; NOTAGENE2")
 
     def test_empty_gene_list_error(self):
         # only comments and blank lines: not a single symbol
@@ -725,7 +725,8 @@ class TestRun(unittest.TestCase):
                          'first, then sorted by gene and transcript; joined with "; ", empty '
                          'values as "-"')
         self.assertEqual(rows["MANE status: annotated"], 3)
-        self.assertEqual(rows["Gene list"], f"list.txt, sha256 {list_sha}, 3 symbols, 2 in MANE")
+        self.assertEqual(rows["Gene list"], f"list.txt, sha256 {list_sha}, 3 symbols, 2 genes in MANE, "
+                         f"1 not found")
         self.assertEqual(rows["Gene list not found"], "NOTAGENE")
         self.assertEqual(rows["Gene list scope"], self.SCOPE_TEXT.format(50))
         self.assertEqual(rows["Gene list: in scope"], 2)
@@ -735,8 +736,8 @@ class TestRun(unittest.TestCase):
         ws = load_workbook(res["excel"])["Run"]
         keys = [r[0] for r in ws.iter_rows(values_only=True) if r[0]]
         expected_block = ["MANE", "MANE transcripts shown", "MANE status: annotated",
-                          "Gene list", "Gene list not found", "Gene list scope",
-                          "Gene list: in scope", "Gene list: outside"]
+                          "Gene list", "Gene list not found", "Gene list names",
+                          "Gene list scope", "Gene list: in scope", "Gene list: outside"]
         i = keys.index("ClinVar license")
         self.assertEqual(keys[i + 1:i + 1 + len(expected_block)], expected_block)
         self.assertEqual(keys[i + 1 + len(expected_block)], "Model")
@@ -862,8 +863,10 @@ class TestRun(unittest.TestCase):
             self.assertEqual(opened, [])
 
     def test_source_gone_before_excel(self):
-        """The gene list or the ClinVar index disappears while the model runs (that can take hours): writing the
-        Excel file fails with the message of that source, and the other source is closed."""
+        """The ClinVar index disappears while the model runs (that can take hours): writing
+        the Excel file fails with the message of that source, and the other source is closed.
+        The gene list is read into memory once at the pre-check, so a gene list that
+        disappears later no longer breaks the run."""
         write_excel = K.write_excel
         for name in ("gene list", "index"):
             with self.subTest(name), self.open_sources() as opened:
@@ -872,6 +875,7 @@ class TestRun(unittest.TestCase):
                 gene_list = self.tmp / f"gone_{short}.txt"
                 gene_list.write_text("TESTP\n", encoding="utf-8")
                 gone = gene_list if name == "gene list" else index
+                list_sha = K.file_sha256(gene_list)[:12]    # read before the file is deleted
 
                 def without_source(*args, **kw):
                     gone.unlink()
@@ -879,12 +883,16 @@ class TestRun(unittest.TestCase):
 
                 runner = self.runner(f"gone_{short}", clinvar=str(index), gene_list=str(gene_list))
                 with unittest.mock.patch.object(K, "write_excel", without_source):
-                    with self.assertRaises(K.CoreError) as cm:
-                        runner.run_all()
-                if name == "gene list":
-                    self.assertEqual(str(cm.exception), f"gene list not found: {gene_list}")
-                else:
-                    self.assertTrue(str(cm.exception).startswith("ClinVar index cannot be opened: "))
+                    if name == "gene list":
+                        res = runner.run_all()          # the list was read at the pre-check: no error
+                        rows = self.run_rows(res)
+                        self.assertEqual(rows["Gene list"],
+                                         f"gone_gene_list.txt, sha256 {list_sha}, "
+                                         "1 symbols, 1 genes in MANE, 0 not found")
+                    else:
+                        with self.assertRaises(K.CoreError) as cm:
+                            runner.run_all()
+                        self.assertTrue(str(cm.exception).startswith("ClinVar index cannot be opened: "))
                 self.assertEqual(opened, [])
 
     def test_precheck_error_closes_clinvar(self):
@@ -1016,6 +1024,139 @@ class TestRun(unittest.TestCase):
                          sorted(["vcf", "vcf_sha256", "assembly", "window", "reasoning",
                                  "prompt", "control", "model_file", "quant"]))
 
+    def _panel_book(self, name="panels.xlsx"):
+        """A workbook over the fixture genes, for the run tests: the panels are on the second
+        sheet, column C has no panel name; on the first sheet the panel names are missing."""
+        from openpyxl import Workbook
+        book = self.tmp / name
+        wb = Workbook()
+        wb.active.title = "No names"
+        wb.active.append(["TESTP", "testm"])
+        wb.active.append(["TESTS", "TESTS"])
+        ws = wb.create_sheet("Panels")
+        for row in (["Solid", "Blood"], ["TESTP", "TESTS", "TESTC"], ["testm", 12], ["NOTAGENE"]):
+            ws.append(row)
+        wb.save(book)
+        return book
+
+    def test_run_with_panels(self):
+        """A whole run with an Excel gene list: Run rows at their place and in order,
+        warnings, Gene_List values."""
+        book = self._panel_book()
+        runner = self.runner("panels", gene_list=str(book), panels=("Blood", "Solid"),
+                             panel_sheet="Panels")
+        v = runner.precheck_result()
+        self.assertEqual(v["mane"]["label"], 'panels.xlsx, sheet "Panels", panels "Blood", "Solid"')
+        self.assertEqual(v["mane"]["symbols"], 5)          # 4 entries + 1 cell
+        self.assertEqual(v["mane"]["found"], 3)
+        self.assertEqual(v["mane"]["not_found"], ["NOTAGENE", "B3 (number 12)"])
+        self.assertEqual(v["mane"]["mapped"], ["testm -> TESTM (case)"])
+        self.assertEqual(v["mane"]["names"], "HGNC 2026-12-01")
+        self.assertEqual([w for w in v["warnings"] if w.startswith("Gene list")],
+                         ['Gene list, sheet "Panels": columns without a panel name are not used: C',
+                          "Gene list, not in MANE: NOTAGENE; B3 (number 12)"])
+        res = runner.run_all()
+        rows = self.run_rows(res)
+        book_sha = K.file_sha256(book)[:12]
+        self.assertEqual(rows["Gene list"],
+                         f'panels.xlsx, sha256 {book_sha}, sheet "Panels", panels "Blood", "Solid", '
+                         "5 symbols, 3 genes in MANE, 2 not found")
+        self.assertEqual(rows["Gene list not found"], "NOTAGENE; B3 (number 12)")
+        self.assertEqual(rows["Gene list mapped"], "testm -> TESTM (case)")
+        self.assertEqual(rows["Gene list names"],
+                         "MANE v1.5 symbols; previous and newer symbols from HGNC 2026-12-01")
+        self.assertEqual(rows["Gene list scope"], self.SCOPE_TEXT.format(50))
+        self.assertEqual(rows["Gene list: in scope"], 2)
+        self.assertEqual(rows["Gene list: outside"], 1)
+        from openpyxl import load_workbook
+        keys = [r[0] for r in load_workbook(res["excel"])["Run"].iter_rows(values_only=True) if r[0]]
+        expected_block = ["MANE", "MANE transcripts shown", "MANE status: annotated",
+                          "Gene list", "Gene list not found", "Gene list mapped",
+                          "Gene list names", "Gene list scope", "Gene list: in scope",
+                          "Gene list: outside"]
+        i = keys.index("ClinVar license")
+        self.assertEqual(keys[i + 1:i + 1 + len(expected_block)], expected_block)
+        self.assertEqual(keys[i + 1 + len(expected_block)], "Model")
+
+    def test_panel_names_missing(self):
+        """The row with the panel names is missing: the first gene of each column would be the
+        panel name, so there is a warning."""
+        runner = self.runner("no_names", gene_list=str(self._panel_book()), panels=("TESTP",), panel_sheet="No names")
+        v = runner.precheck_result()
+        self.assertEqual([w for w in v["warnings"] if w.startswith("Gene list")],
+                         ['Gene list, sheet "No names": most panel names are gene symbols, is the row with the panel '
+                          'names missing?'])
+
+    def test_file_name_like_a_label(self):
+        book = self._panel_book("panels, sheet 2.xlsx")
+        res = self.runner("label", gene_list=str(book), panels=("Solid",), panel_sheet="Panels").run_all()
+        self.assertEqual(self.run_rows(res)["Gene list"],
+                         f'panels, sheet 2.xlsx, sha256 {K.file_sha256(book)[:12]}, sheet "Panels", panel "Solid", '
+                         "3 symbols, 2 genes in MANE, 1 not found")
+
+    def test_run_with_panels_default_sheet(self):
+        # a workbook with one sheet: --panel-sheet is not needed
+        book = self.tmp / "one_sheet.xlsx"
+        from openpyxl import Workbook
+        wb = Workbook()
+        wb.active["A1"] = "Solid"
+        wb.active["A2"] = "TESTP"
+        wb.save(book)
+        runner = self.runner("panels_default", gene_list=str(book), panels=("Solid",))
+        res = runner.run_all()
+        rows = self.run_rows(res)
+        self.assertEqual(rows["Gene list"],
+                         f'one_sheet.xlsx, sha256 {K.file_sha256(book)[:12]}, sheet "Sheet", '
+                         'panel "Solid", 1 symbols, 1 genes in MANE, 0 not found')
+
+    def test_run_hg19_with_panels(self):
+        """An hg19 run with panels: no variant is looked up in MANE, but the gene list
+        rows are written and the gene list is still read from the workbook."""
+        book = self._panel_book()
+        runner = self.runner("panels_hg19", gene_list=str(book), panels=("Solid",),
+                             panel_sheet="Panels", assembly="hg19")
+        v = runner.precheck_result()
+        self.assertEqual(v["mane"]["found"], 2)
+        self.assertEqual(v["warnings"][:2],
+                         ['Gene list, sheet "Panels": columns without a panel name are not used: C',
+                          "Gene list, not in MANE: NOTAGENE"])
+        res = runner.run_all()
+        self.assertEqual(self.run_rows(res)["Gene list"],
+                         f'panels.xlsx, sha256 {K.file_sha256(book)[:12]}, sheet "Panels", panel "Solid", '
+                         "3 symbols, 2 genes in MANE, 1 not found")
+        self.assertEqual(runner.v["mane"]["gene_list"], {})
+        r = self.lines_dict(res)
+        self.assertIsNone(r[("chr1", 700, other(self.fx.seq[699]))]["Gene_List"])
+
+    def test_list_file_changed_between_precheck_and_excel(self):
+        """The Excel file is read once at the pre-check: when it is changed or deleted before
+        the result is written, the result is still that of the pre-check."""
+        write_excel = K.write_excel
+        for what in ("changed", "deleted"):
+            with self.subTest(what):
+                book = self._panel_book(f"{what}.xlsx")
+                book_sha = K.file_sha256(book)[:12]
+                runner = self.runner(f"panels_{what}", gene_list=str(book), panels=("Solid",), panel_sheet="Panels")
+
+                def write_later(*args, **kw):
+                    if what == "deleted":
+                        book.unlink()
+                    else:
+                        from openpyxl import load_workbook
+                        wb = load_workbook(book)
+                        wb["Panels"]["A2"] = "TESTS"          # another gene in the same panel
+                        wb.save(book)
+                        self.assertNotEqual(K.file_sha256(book)[:12], book_sha)
+                    return write_excel(*args, **kw)
+
+                with unittest.mock.patch.object(K, "write_excel", write_later):
+                    res = runner.run_all()
+                rows = self.run_rows(res)
+                self.assertEqual(rows["Gene list"],
+                                 f'{what}.xlsx, sha256 {book_sha}, sheet "Panels", panel "Solid", '
+                                 "3 symbols, 2 genes in MANE, 1 not found")
+                self.assertEqual((rows["Gene list: in scope"], rows["Gene list: outside"]), (2, 1))
+
 
 class TestCommandLine(unittest.TestCase):
     """Command line arguments: --mane, --gene-list, --gene-pad (also -1 -> error), auto.
@@ -1070,7 +1211,8 @@ class TestCommandLine(unittest.TestCase):
         rc, lines = self.mane_line([self.vcf, "--genome-folder", str(self.genome), "--check-only",
                                     "--mane", str(self.fx.mane_dir), "--gene-list", str(self.list)])
         self.assertEqual(rc, 0)
-        self.assertIn("MANE v1.5 from mane; gene list list.txt: 1 symbols, 1 in MANE", lines)
+        self.assertIn("MANE v1.5 from mane; gene list list.txt: "
+                      "1 symbols, 1 genes in MANE, 0 not found", lines)
 
     def test_cli_symbol_not_found(self):
         partly = self.tmp / "partly.txt"
@@ -1078,7 +1220,9 @@ class TestCommandLine(unittest.TestCase):
         rc, lines = self.mane_line([self.vcf, "--genome-folder", str(self.genome), "--check-only",
                                     "--mane", str(self.fx.mane_dir), "--gene-list", str(partly)])
         self.assertEqual(rc, 0)
-        self.assertIn("MANE v1.5 from mane; gene list partly.txt: 2 symbols, 1 in MANE (not found: NOTAGENE)", lines)
+        self.assertIn("MANE v1.5 from mane; gene list partly.txt: "
+                      "2 symbols, 1 genes in MANE, "
+                      "1 not found (NOTAGENE)", lines)
 
     def test_cli_no_gene_list(self):
         rc, lines = self.mane_line([self.vcf, "--genome-folder", str(self.genome), "--check-only",
@@ -1091,13 +1235,65 @@ class TestCommandLine(unittest.TestCase):
                                     "--mane", str(self.fx.mane_dir), "--gene-list", str(self.list),
                                     "--gene-pad", "0"])
         self.assertEqual(rc, 0)
-        self.assertIn("MANE v1.5 from mane; gene list list.txt: 1 symbols, 1 in MANE", lines)
+        self.assertIn("MANE v1.5 from mane; gene list list.txt: "
+                      "1 symbols, 1 genes in MANE, 0 not found", lines)
 
     def test_cli_gene_pad_negative(self):
         with self.assertRaises(SystemExit) as cm:
             K.main([self.vcf, "--genome-folder", str(self.genome), "--check-only",
                     "--mane", str(self.fx.mane_dir), "--gene-pad", "-1"])
         self.assertEqual(cm.exception.code, 2)
+
+    def _panel_book(self):
+        from openpyxl import Workbook
+        book = self.tmp / "cli_panels.xlsx"
+        wb = Workbook()
+        wb.active.title = "Overview"         # several sheets: --panel-sheet is needed
+        ws = wb.create_sheet("Panels")
+        for row in (["Solid", "Blood"], ["TESTP", "testm"], [None, "NOTAGENE"], [None, "TESTP/TESTS"]):
+            ws.append(row)                   # testm: case-insensitive match -> mapped line
+        wb.save(book)
+        return book
+
+    def test_cli_panel_without_gene_list(self):
+        for extra in (["--panel", "Solid"], ["--panel-sheet", "Panels"]):
+            with self.subTest(extra=extra):
+                out = io.StringIO()
+                with redirect_stdout(out), redirect_stderr(io.StringIO()) as err:
+                    with self.assertRaises(SystemExit) as cm:
+                        K.main([self.vcf, "--genome-folder", str(self.genome), "--check-only",
+                                "--mane", str(self.fx.mane_dir)] + extra)
+                self.assertEqual(cm.exception.code, 2)
+                self.assertIn("--panel and --panel-sheet need --gene-list", err.getvalue())
+
+    def test_cli_panels(self):
+        book = self._panel_book()
+        rc, lines = self.mane_line([self.vcf, "--genome-folder", str(self.genome), "--check-only",
+                                    "--mane", str(self.fx.mane_dir), "--gene-list", str(book),
+                                    "--panel-sheet", "Panels", "--panel", "Solid"])
+        self.assertEqual(rc, 0)
+        self.assertIn('MANE v1.5 from mane; gene list cli_panels.xlsx, sheet "Panels", panel "Solid": '
+                      '1 symbols, 1 genes in MANE, 0 not found', lines)
+        self.assertFalse([z for z in lines if z.startswith("Gene list mapped")])
+
+    def test_cli_panels_with_mapped_line(self):
+        book = self._panel_book()
+        rc, lines = self.mane_line([self.vcf, "--genome-folder", str(self.genome), "--check-only",
+                                    "--mane", str(self.fx.mane_dir), "--gene-list", str(book),
+                                    "--panel-sheet", "Panels", "--panel", "Blood",
+                                    "--panel", "solid"])
+        self.assertEqual(rc, 0)
+        self.assertIn('MANE v1.5 from mane; gene list cli_panels.xlsx, sheet "Panels", panels "Blood", "Solid": '
+                      '4 symbols, 2 genes in MANE, 2 not found (NOTAGENE; TESTP/TESTS (several genes in one '
+                      'entry))', lines)
+        self.assertIn("Gene list mapped: testm -> TESTM (case)", lines)
+
+    def test_cli_panel_with_text_list(self):
+        rc, lines = self.mane_line([self.vcf, "--genome-folder", str(self.genome), "--check-only",
+                                    "--mane", str(self.fx.mane_dir), "--gene-list", str(self.list),
+                                    "--panel", "Solid"])
+        self.assertEqual(rc, 1)
+        self.assertIn("ERROR: panels need an Excel file as gene list: list.txt", lines)
 
     def test_cli_without_mane(self):
         rc, lines = self.mane_line([self.vcf, "--genome-folder", str(self.genome), "--check-only"])
@@ -1135,7 +1331,8 @@ class TestCommandLine(unittest.TestCase):
                                     "--mane", "auto", "--gene-list", str(self.list)],
                                    patch_root=self.prog_with)
         self.assertEqual(rc, 0)
-        self.assertIn("MANE v1.5 from mane; gene list list.txt: 1 symbols, 1 in MANE", lines)
+        self.assertIn("MANE v1.5 from mane; gene list list.txt: "
+                      "1 symbols, 1 genes in MANE, 0 not found", lines)
 
     def test_cli_auto_with_data_whole_run(self):
         # a whole run with --mane auto fills the MANE columns (fake server, one allele)

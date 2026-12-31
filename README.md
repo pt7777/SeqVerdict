@@ -147,7 +147,8 @@ Terms and notation follow Ensembl VEP, with a few differences where VEP's notati
 example, a frame shift in the stop codon is written as an extension (`p.Ter212GluextTer6`), because the protein gets longer;
 VEP writes `p.Ter212=`. The top of `mane.py` lists all differences.
 
-A gene list is a text file with one gene symbol per line. The column `Gene_List` then shows `in scope` for variants in an
+A gene list is a text file with one gene symbol per line or, on the command line, a
+[panel from an Excel file](#gene-panels-from-an-excel-file). The column `Gene_List` then shows `in scope` for variants in an
 exon of a listed gene, with each exon widened by 50 bases on both sides. Variants elsewhere are
 `in scope (known position)` if ClinVar links them to a listed gene with a (likely) pathogenic or a comparable somatic
 classification, otherwise `outside`. The `Run` sheet states the exact rule. No variant is left out of the Excel file.
@@ -168,6 +169,27 @@ curl -L -o mane/MANE.GRCh38.v1.5.summary.txt.gz https://ftp.ncbi.nlm.nih.gov/ref
 .venv/bin/python seqverdict/seqverdict_core.py sample.vcf.gz --llama-server llama/cpu/llama-server \
     --model-file models/carbon-x-q5_k_m.gguf --clinvar auto --mane auto --gene-list genes.txt
 ```
+
+### Gene panels from an Excel file
+
+From version 0.5.11, `--gene-list` also reads an Excel file (`.xlsx`) with one column per panel and the panel name above the
+genes. `--panel` names the panel and can be repeated. `--panel-sheet` names the sheet if the file has more than one:
+
+```sh
+.venv/bin/python seqverdict/seqverdict_core.py sample.vcf.gz --llama-server llama/cpu/llama-server \
+    --model-file models/carbon-x-q5_k_m.gguf --clinvar auto --mane auto \
+    --gene-list panels.xlsx --panel-sheet Panels --panel "Solid A" --panel "Solid B"
+```
+
+Without `--panel`, the program stops and lists the panels of the sheet. The row with the panel names is the first one in which
+more than half of the used columns contain text, so a title or a row of counts above it does no harm.
+
+Previous gene symbols, and newer ones that MANE does not use yet, lead to the MANE gene, for example `FAM46C` to `TENT5C`. This
+also applies to text files. The names come from HGNC (`seqverdict/hgnc_names.tsv`); a name that stood for more than one gene is
+not translated. If an entry is not a gene symbol itself, its first word counts: `RAF1 (CRAF)` is read as `RAF1`.
+
+The `Run` sheet lists the file, sheet, panels, every translated name and every entry without a gene. This includes cells that
+Excel has turned into a date, such as `SEPT9`.
 
 ## Speed
 
@@ -241,6 +263,7 @@ Non-SNV 85.1 %) and 29.8 % on GenomeQA splice-site questions.
 .venv/bin/python seqverdict/test_download.py
 .venv/bin/python seqverdict/test_mane.py
 .venv/bin/python seqverdict/test_mane_stage.py
+.venv/bin/python seqverdict/test_gene_lists.py
 .venv/bin/python seqverdict/smoke_test_gui.py                  # needs a display (Linux without one: xvfb-run -a)
 ```
 
@@ -250,8 +273,8 @@ Otherwise, tests that require those files or other large test data are skipped.
 
 `test_mane.py` covers `mane.py`, which annotates variants on MANE transcripts (consequence, HGVS c. and p. notation)
 following the rules of Ensembl VEP, apart from the differences named above. `test_mane_stage.py` covers the Excel columns
-and the gene list built on it. Without the two MANE files in `mane/` or without `genome/hg38.2bit`, both run on synthetic
-data only.
+and the gene list built on it, `test_gene_lists.py` the reading of gene lists and panels. Without the two MANE files in
+`mane/` or without `genome/hg38.2bit`, the first two run on synthetic data only.
 
 ## License
 
@@ -260,3 +283,6 @@ SeqVerdict is licensed under the MIT License; see [LICENSE](LICENSE).
 The following components are downloaded separately and are not part of this repository: the Carbon-X model (Apache
 License 2.0, HuggingFaceBio), llama.cpp (MIT License), the UCSC reference genomes, ClinVar (NCBI) and MANE (NCBI and
 EMBL-EBI). License texts and notes are available in [`seqverdict/licenses/`](seqverdict/licenses/).
+
+The table of previous and newer gene symbols, `seqverdict/hgnc_names.tsv`, is part of this repository. It is made from the
+complete gene set of the HUGO Gene Nomenclature Committee ([HGNC](https://www.genenames.org), CC0).

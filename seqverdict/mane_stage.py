@@ -155,6 +155,16 @@ def _known_position(cv: dict, genes: set) -> bool:
     return any(_TIER.match(x) for x in _parts(cv.get("sci")))
 
 
+def _load_gene_list(gene_list):
+    """A gene list file as a gene_lists.GeneList (text list or Excel); its errors are
+    ManeStageErrors, like the errors of read_gene_list()."""
+    import gene_lists
+    try:
+        return gene_lists.load(Path(gene_list))
+    except gene_lists.GeneListError as ex:
+        raise ManeStageError(str(ex)) from None
+
+
 class Stage:
     """One open MANE pass: MANE database, genome and gene list region for a run.
     for_allele() is called for every allele row of the pass; the results are cached per
@@ -170,35 +180,46 @@ class Stage:
         self.gff_sha = _sha256(self.mane_dir / GFF_NAME)
         self.db = _load_db(self.mane_dir)
         # the gene list is read and validated before the genome is opened, so a missing or
-        # unusable list cannot leave the genome file open
-        self.symbols = []          # symbols of the gene list (as written)
+        # unusable list cannot leave the genome file open; a gene_lists.GeneList (an opened
+        # Excel file, read once per Run) or a path of a text list (the GUI still passes one)
+        self.symbols = []          # entries of the gene list (as written)
         self.found = set()         # matched MANE gene symbols
-        self.not_found = []        # symbols without a MANE match
+        self.not_found = []        # entries without a MANE match, and the cells of a panel
+        self.mapped = []           # "FAM46C -> TENT5C (previous symbol)" per mapped entry
+        self.label = ""           # label of the gene list (file, sheet, panels) or ""
+        self.names = ""           # names version of hgnc_names.tsv, or "" without a list
         self.list_sha = ""
         self.spans = {}
         if gene_list:
-            p = Path(gene_list)
-            self.symbols = read_gene_list(p)      # missing/unreadable file -> ManeStageError
-            self.list_sha = _sha256(p)[:12]
-            exact = {t.gene for t in self.db.transcripts}
-            upper = {g.upper(): g for g in exact}
-            seen = set()
-            for s in self.symbols:
-                hit = s if s in exact else upper.get(s.upper())
-                if hit is not None and hit not in seen:
-                    seen.add(hit)
-                    self.found.add(hit)
-                elif hit is None:
-                    self.not_found.append(s)
-            if not self.found:
-                if not self.symbols:
-                    raise ManeStageError(f"gene list contains no gene symbol: {p.name}")
-                raise ManeStageError("no symbol of the gene list was found in MANE: "
-                                     + ", ".join(self.symbols))
+            import gene_lists
+            gl = gene_list if isinstance(gene_list, gene_lists.GeneList) else \
+                _load_gene_list(gene_list)   # missing/unreadable file -> ManeStageError
+            try:
+                resolved = gene_lists.resolve(gl, {t.gene: t.hgnc_id for t in self.db.transcripts})
+            except gene_lists.GeneListError as ex:
+                raise ManeStageError(str(ex)) from None
+            self.symbols = list(gl.entries) + list(gl.cells)
+            self.found = set(resolved.genes)
+            self.not_found = list(resolved.not_found)
+            self.mapped = list(resolved.mapped)
+            self.label = gl.label
+            self.names = gene_lists.names_version()
+            self.list_sha = gl.sha[:12]
+            self.notes = list(gl.notes)
+            if gl.sheet is not None and gl.sheet.panels:
+                # a sheet whose "panel names" are gene symbols: the row with the panel names
+                # is probably missing, so the genes were read as panel names
+                upper = {t.gene.upper() for t in self.db.transcripts}
+                hits = sum(1 for p in gl.sheet.panels if p.name.upper() in upper)
+                if 2 * hits > len(gl.sheet.panels):
+                    self.notes.append(f'Gene list, sheet "{gl.sheet.name}": most panel names are gene '
+                                      "symbols, is the row with the panel names missing?")
             for t in self.db.transcripts:
                 if t.gene in self.found:
                     self.spans.setdefault(t.chrom, []).extend(
                         (x.start - gene_pad, x.end + gene_pad) for x in t.exons)
+        else:
+            self.notes = []
         # hg19: MANE data are GRCh38, nothing is annotated (the gene list is still validated)
         self.genome = None if assembly == "hg19" else mane._CachedTwoBit(str(Path(genome_folder) / f"{assembly}.2bit"))
         self._cache = {}
@@ -281,7 +302,8 @@ class Stage:
 
 def open_stage(mane_dir, genome_folder, assembly, gene_list="", gene_pad=50) -> Stage:
     """Stage of a pass; raises ManeStageError (a CoreError) when the folder is not a MANE
-    folder or the gene list is unusable."""
+    folder or the gene list is unusable. gene_list is a gene_lists.GeneList or a path of a
+    text list."""
     if not is_mane_dir(mane_dir):
         raise ManeStageError(f"not a MANE folder (expects {GFF_NAME} and {SUMMARY_NAME}): {mane_dir}")
     return Stage(mane_dir, genome_folder, assembly, gene_list=gene_list, gene_pad=gene_pad)
