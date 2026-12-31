@@ -56,6 +56,7 @@ than an empty column. Display only: neither ClinVar nor the DNA model is affecte
 Gene panels (0.5.11, gene_lists.py): "Gene list…" also takes an Excel file with one column per panel. A window shows
 its sheets and panels (PanelDialog). File and sheet are remembered (seqverdict.json "gene_list_book"), the panels are
 not, for the same reason. --gene-list, --panel and --panel-sheet do the same at the start (for the package test).
+"Advanced settings…" → "Gene list": how far from an exon a variant is still in scope (seqverdict.json "gene_pad").
 """
 from __future__ import annotations
 
@@ -109,6 +110,7 @@ INFO_LINES = (('assembly', 'Genome'), ('variants', 'Variants'), ('ref', 'REF che
                ('mane', 'Genes (MANE)'), ('device', 'Device'),
                ('model_file', 'Model'), ('timestamp', 'Estimated time'), ('output', 'Excel file'),
                ('progress', 'Saved progress'), ('warning', 'Warning'))
+GENE_PAD_MAX = 1000       # "Advanced settings…" → "Gene list": largest margin around an exon in bases
 CHECKBOX_PX = 13          # checkboxes and radio buttons at 100 % (clam default 10 px, does not grow with scaling)
 
 
@@ -138,6 +140,12 @@ def clock_text(s) -> str:
 def capital(x) -> str:
     """Text of an error with a capital letter at the start."""
     return str(x)[:1].upper() + str(x)[1:]
+
+
+def pad_number(text):
+    """Whole number from 0 to GENE_PAD_MAX, otherwise None."""
+    s = str(text).strip()
+    return int(s) if s.isascii() and s.isdigit() and len(s) < 6 and int(s) <= GENE_PAD_MAX else None
 
 
 def size_text(n) -> str:
@@ -275,6 +283,9 @@ def theme(root: tk.Tk, scale: float = 1.0) -> int:
            foreground=[('readonly', F['text']), ('disabled', F['pale'])],
            selectbackground=[('readonly', F['field_name'])], selectforeground=[('readonly', F['text'])],
            background=[('active', F['button_active'])])
+    st.configure('TSpinbox', fieldbackground=F['field_name'], background=F['button'], arrowcolor=F['text'],
+                 arrowsize=round(10 * scale))
+    st.map('TSpinbox', background=[('active', F['button_active'])])
     root.option_add('*TCombobox*Listbox.background', F['field_name'])
     root.option_add('*TCombobox*Listbox.foreground', F['text'])
     root.option_add('*TCombobox*Listbox.selectBackground', F['selection'])
@@ -335,6 +346,9 @@ class Dialog(tk.Toplevel):
         el = self.master.winfo_toplevel()
         x = el.winfo_rootx() + max(0, (el.winfo_width() - self.winfo_reqwidth()) // 2)
         y = el.winfo_rooty() + max(0, (el.winfo_height() - self.winfo_reqheight()) // 3)
+        height_px = self.winfo_screenheight()
+        if 0 <= y < height_px:      # 0.5.11: buttons above the taskbar (with the title bar about 80 px at 100 %)
+            y = max(0, min(y, height_px - round(80 * getattr(el, 'scale', 1.0)) - self.winfo_reqheight()))
         self.geometry(f'+{x}+{y}')
         self.deiconify()
         self.lift()
@@ -356,9 +370,9 @@ class Dialog(tk.Toplevel):
 
 
 class AdvancedDialog(Dialog):
-    """"Advanced settings…": device (Automatic / CPU only), "Repeat device test" and (0.5.6) "Skip the DNA model when
-    ClinVar is clear". Everything applies only with OK;
-    result = {'device': 'auto'|'cpu', 'test_new': bool, 'clinvar_decides': bool}, None on Cancel."""
+    """"Advanced settings…": device (Automatic / CPU only), "Repeat device test", (0.5.6) "Skip the DNA model when
+    ClinVar is clear" and (0.5.11) how far from an exon the gene list reaches. Everything applies only with OK;
+    result = {'device': 'auto'|'cpu', 'test_new': bool, 'clinvar_decides': bool, 'gene_pad': int}, None on Cancel."""
 
     def __init__(self, app):
         super().__init__(app, 'Advanced settings', '', (('OK', True), ('Cancel', None)))
@@ -403,6 +417,17 @@ class AdvancedDialog(Dialog):
             ttk.Label(i, text='No ClinVar data installed: "Download…" → ClinVar. Until then every variant goes to '
                               'the DNA model.', style='Warn.TLabel', wraplength=width_px, justify='left').pack(
                 anchor='w', pady=(6, 0))
+        ttk.Label(i, text='Gene list', style='Bold.TLabel').pack(anchor='w', pady=(18, 0))
+        row = ttk.Frame(i)
+        row.pack(anchor='w', pady=(8, 0))
+        ttk.Label(row, text='Variants up to').pack(side='left')
+        self.pad_field = ttk.Spinbox(row, from_=0, to=GENE_PAD_MAX, increment=10, width=5, justify='right')
+        self.pad_field.set(app.gene_pad())
+        self.pad_field.pack(side='left', padx=6)
+        ttk.Label(row, text='bases from an exon of a listed gene are in scope').pack(side='left')
+        self.pad_label = ttk.Label(i, text=f'Default: {K.Settings.gene_pad}. Applies to all genes of a list and to all '
+                                           'following runs.', style='Pale.TLabel', wraplength=width_px, justify='left')
+        self.pad_label.pack(anchor='w', pady=(4, 0))
 
     def _test_remember(self) -> None:
         self.test_new = True
@@ -411,8 +436,13 @@ class AdvancedDialog(Dialog):
                                       'has variants left to compute (about 1–3 min).', style='Accent.TLabel')
 
     def done(self, val) -> None:
+        pad = pad_number(self.pad_field.get())
+        if val and pad is None:                         # the window stays open
+            self.pad_label.configure(text=f'Please enter a whole number from 0 to {GENE_PAD_MAX}.',
+                                     style='Error.TLabel')
+            return self.pad_field.focus_set()
         self.result = {'device': self.picked.get(), 'test_new': self.test_new,
-                         'clinvar_decides': self.clinvar_choice.get()} if val else None
+                         'clinvar_decides': self.clinvar_choice.get(), 'gene_pad': pad} if val else None
         self.picked = self.clinvar_choice = None        # release the Tk variables here in the main thread: otherwise the memory cleanup clears them
         self.destroy()          # later, possibly in the worker thread ("main thread is not in main loop")
 
@@ -1545,15 +1575,25 @@ class App(tk.Tk):
             return
         if res.get('test_new'):
             self.test_reset()
+        again = False                                       # the counting of the pre-check or the Excel file changes
         cv = res.get('clinvar_decides')
         if cv is not None and bool(cv) != self.clinvar_decides():
             self.file_path.set_value('clinvar_decides', bool(cv))
             self.log_sink('ClinVar: clear variants skip the DNA model (Advanced settings).' if cv else
                            'ClinVar: the DNA model also assesses ClinVar-clear variants (Advanced settings).')
-            if self.runner is not None and self.vcf:            # the counting of the pre-check changes
-                self.choose_vcf(self.vcf, assembly=self.runner.e.assembly, anyway=self.runner.e.anyway, new_file=False)
-            else:
-                self._show_clinvar()
+            again = True
+        pad = res.get('gene_pad')
+        if pad is not None and pad != self.gene_pad():
+            self.file_path.set_value('gene_pad', pad)
+            self.log_sink(f'Gene list: variants up to {pad} bases from an exon are in scope (Advanced settings).')
+            if self.gene_list:
+                self.excel = None                           # written with the previous number
+                again = True
+        if again and self.runner is not None and self.vcf:
+            self.choose_vcf(self.vcf, assembly=self.runner.e.assembly, anyway=self.runner.e.anyway, new_file=False)
+        elif again:
+            self._show_clinvar()
+            self._show_mane()
         if res.get('device') in ('auto', 'cpu') and res['device'] != self.file_path.get('device_choice', 'auto'):
             self.file_path.set_value('device_choice', res['device'])
             self.log_sink('Device: CPU only (Advanced settings).' if res['device'] == 'cpu' else
@@ -1592,6 +1632,11 @@ class App(tk.Tk):
         everywhere left-aligned: the normalization changed 0 entries)."""
         fpath = self.folder_for('assembly') / 'hg38.2bit'
         return str(fpath) if fpath.is_file() else None
+
+    def gene_pad(self) -> int:
+        """Bases from an exon that still count as in scope for the gene list (0.5.11, "Advanced settings…")."""
+        n = pad_number(self.file_path.get('gene_pad'))
+        return K.Settings.gene_pad if n is None else n
 
     def clinvar_decides(self) -> bool:
         return bool(self.file_path.get('clinvar_decides', True))
@@ -1695,11 +1740,11 @@ class App(tk.Tk):
         if not self.gene_list:
             return self.val('mane', f'{L.MANE_RELEASE}, no gene list (optional: a text file with one gene symbol per '
                                     'line, or an Excel file with gene panels)')
-        text = f'{L.MANE_RELEASE} with gene list {self.gene_label}: {self.gene_symbols} symbols'
-        if v is not None and v['mane']['symbols']:
-            text += self._found_text()
-            if v['mane']['gene_list']:
-                text += '; ' + self._scope_text()
+        checked = v is not None and v['mane']['symbols']
+        text = (f'{L.MANE_RELEASE} with gene list {self.gene_label}: {self.gene_symbols} symbols'
+                + (self._found_text() if checked else '') + f', exons ±{self.gene_pad()} bp')
+        if checked and v['mane']['gene_list']:
+            text += '; ' + self._scope_text()
         self.val('mane', text)
 
     def _found_text(self) -> str:
@@ -2117,7 +2162,7 @@ class App(tk.Tk):
                             clinvar=str(self.clinvar) if self.clinvar else '',      # 0.5.6
                             clinvar_decides=self.clinvar_decides(),
                             mane=str(self.mane) if self.mane else '', gene_list=self.gene_list,     # 0.5.10
-                            panels=self.gene_panels, panel_sheet=self.gene_sheet)      # 0.5.11
+                            panels=self.gene_panels, panel_sheet=self.gene_sheet, gene_pad=self.gene_pad())   # 0.5.11
         runner = K.Run(e, report=lambda t: self._post.put(('report', t)))
         self.runner = self.v = self.ps = None
         self._empty_precheck('…')
@@ -2149,7 +2194,8 @@ class App(tk.Tk):
                            f'for {c["skipped"]}.')
         m = v['mane']
         if m['symbols']:
-            self.log_sink(f'Gene list {m["label"]}: {m["symbols"]} symbols{self._found_text()}.')
+            self.log_sink(f'Gene list {m["label"]}: {m["symbols"]} symbols{self._found_text()}, exons '
+                           f'±{runner.e.gene_pad} bp.')
         if m['mapped']:
             self.log_sink(f'Gene list mapped: {"; ".join(m["mapped"])}')
         for w_ in v['warnings']:

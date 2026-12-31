@@ -156,8 +156,9 @@ classification, otherwise `outside`. The `Run` sheet states the exact rule. No v
 These columns are for display only. They change neither the ClinVar pre-screening nor the model's verdict.
 
 **Graphical interface** (from version 0.5.10): "Download…" → "MANE 1.5 (NCBI), GRCh38" fetches both files. "Gene list…" in
-the main window selects a text file or an Excel file with panels. For a VCF file that is already assessed, "Rewrite Excel"
-then writes the new columns without running the model again.
+the main window selects a text file or an Excel file with panels. From version 0.5.11, "Advanced settings…" → "Gene list"
+changes the 50 bases (0 to 1000). For a VCF file that is already assessed, "Rewrite Excel" then writes the new columns
+without running the model again.
 
 **Command line:** `--mane auto` uses the files in `mane/`; `--gene-list` names the gene list and `--gene-pad N` changes the
 50 bases. Without the graphical interface, download the two files first:

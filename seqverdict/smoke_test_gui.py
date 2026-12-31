@@ -26,7 +26,8 @@ run, nothing "no DNA model".
 them missing, "Use a file…", "Delete" with the cache), row "Genes (MANE)" with "Gene list…" and "Remove": unusable
 file refused, list without a known gene, hg19, Excel columns after "Rewrite Excel" without a new model request.
 0.5.11 (part_mane): "Gene list…" with an Excel file: sheet and panels in a window, also unusable ones; the file and the
-sheet are remembered, the panels are not; "Other file…", file missing, gene list from the command line.
+sheet are remembered, the panels are not; "Other file…", file missing, gene list from the command line. "Advanced
+settings…" → gene list: how many bases from an exon still count as in scope.
 
 Start: xvfb-run -a python smoke_test_gui.py
 """
@@ -1122,7 +1123,8 @@ def part_mane(tmp):
         step('0.5.10: gene list (UTF-16 as from Excel): pre-check, column Gene_List, counts in row and log')
         choose(panel)
         wait_check('pre-check with gene list')
-        assert val(app, 'mane') == f'1.5 with gene list {panel.name}: 3 symbols, 2 genes in MANE, 1 not found', val(app, 'mane')
+        assert val(app, 'mane') == (f'1.5 with gene list {panel.name}: 3 symbols, 2 genes in MANE, 1 not found, '
+                                    'exons ±50 bp'), val(app, 'mane')
         assert 'Gene list, not in MANE: NOTAGENE' in val(app, 'warning'), val(app, 'warning')
         assert app.gene_remove_button.winfo_manager() and app.excel_button.instate(['disabled'])
         assert 'the current ClinVar and MANE data and gene list' in app.status_text.cget('text')
@@ -1132,9 +1134,9 @@ def part_mane(tmp):
         assert r['Gene list'].endswith(', 3 symbols, 2 genes in MANE, 1 not found'), r
         assert (r['Gene list: in scope'], r['Gene list: outside'], r['Gene list not found']) == (2, 1, 'NOTAGENE'), r
         assert len(starts) == n_start, 'no llama-server needed'
-        assert val(app, 'mane').endswith('3 symbols, 2 genes in MANE, 1 not found; 2 in scope, 1 outside'), val(app, 'mane')
+        assert val(app, 'mane').endswith('1 not found, exons ±50 bp; 2 in scope, 1 outside'), val(app, 'mane')
         for line in (f'Gene list chosen: {panel} (3 symbols).',
-                     f'Gene list {panel.name}: 3 symbols, 2 genes in MANE, 1 not found.',
+                     f'Gene list {panel.name}: 3 symbols, 2 genes in MANE, 1 not found, exons ±50 bp.',
                      'Gene list mapped: testm -> TESTM (case)',
                      f', MANE 1.5 with gene list {panel.name}, without ClinVar.',
                      f'Gene list {panel.name}: 2 in scope, 1 outside.'):
@@ -1219,7 +1221,8 @@ def part_mane(tmp):
         label = f'{lab.name}, sheet "Panels", panels "Lab A", "Lab B"'
         e = app.runner.e
         assert (e.gene_list, e.panels, e.panel_sheet) == (str(lab), ('Lab A', 'Lab B'), 'Panels'), e
-        assert val(app, 'mane') == f'1.5 with gene list {label}: 5 symbols, 3 genes in MANE, 1 not found', val(app, 'mane')
+        assert val(app, 'mane') == (f'1.5 with gene list {label}: 5 symbols, 3 genes in MANE, 1 not found, '
+                                    'exons ±50 bp'), val(app, 'mane')
         assert unnamed in val(app, 'warning') and 'not in MANE: NOTAGENE' in val(app, 'warning'), val(app, 'warning')
         z, r = run('Excel with panels')
         assert [x['Gene_List'] for x in z] == ['in scope', 'in scope', 'outside'], z
@@ -1228,7 +1231,7 @@ def part_mane(tmp):
         assert (r['Gene list mapped'], r['Gene list not found']) == ('testm -> TESTM (case)', 'NOTAGENE'), r
         assert len(starts) == n_start, 'no llama-server needed'
         for line in (f'Gene list chosen: {lab}, sheet "Panels", panels "Lab A", "Lab B" (5 symbols).',
-                     f'Gene list {label}: 5 symbols, 3 genes in MANE, 1 not found.',
+                     f'Gene list {label}: 5 symbols, 3 genes in MANE, 1 not found, exons ±50 bp.',
                      f', MANE 1.5 with gene list {label}, without ClinVar.',
                      f'Gene list {label}: 2 in scope, 1 outside.'):
             assert line in log(), (line, log()[-2000:])
@@ -1281,13 +1284,63 @@ def part_mane(tmp):
         app.arguments('', str(lab), ['Lab A'], 'Panels')
         wait_check('pre-check with the panel of the command line')
         assert app.runner.e.panels == ('Lab A',) and val(app, 'mane').endswith(
-            'panel "Lab A": 2 symbols, 2 genes in MANE')
+            'panel "Lab A": 2 symbols, 2 genes in MANE, exons ±50 bp')
         ended, app.autostart, app._autostart_end = [], True, lambda ok, text: ended.append((ok, text))
         app.arguments(str(vcf), str(lab), ['Lab C'], 'Panels')
         assert ended == [(False, 'Gene list: sheet "Panels" has no panel "Lab C" (panels: "Lab A", "Lab B", "Twice", '
                                  '"Twice", "Empty")')] and app.app_state == 'ready', (ended, app.app_state)
         app.autostart = False
         del app._autostart_end
+
+        step('0.5.11: "Advanced settings…" → gene list: 0 to 1000 bases from an exon; pre-check again, Excel new')
+        near = write_vcf(base / 'near.vcf', HEADER38, vcf_lines(fx.seq, (700, 970)))      # 970: 70 bases behind an exon
+        app.choose_vcf(near)
+        wait_check('pre-check near.vcf')
+        z, r = run('run near.vcf')
+        assert [x['Gene_List'] for x in z] == ['in scope', 'outside'] and 'widened by 50 bp' in r['Gene list scope'], (z, r)
+        assert [G.pad_number(x) for x in ('', 'x', 100.0, -1, 1001, '9' * 5000, True, None)] == [None] * 8
+        assert [G.pad_number(x) for x in (0, ' 100 ', 1000)] == [0, 100, 1000]
+        excel, dlg = app.excel, app.advanced_dialog()
+        dlg.display()
+        assert dlg.pad_field.get() == '50' and '0 to' not in dlg.pad_label.cget('text')
+        photo(dlg, 'mane-5-advanced')
+        for wrong in ('', '-1', '1001', '5 0', 'abc'):
+            dlg.pad_field.set(wrong)
+            dlg.buttons['OK'].invoke()
+            assert dlg.winfo_exists() and dlg.pad_label.cget('text') == 'Please enter a whole number from 0 to 1000.'
+        dlg.pad_field.set('90')
+        dlg.pad_field.event_generate('<<Increment>>')               # the arrows of the field
+        assert dlg.pad_field.get() == '100', dlg.pad_field.get()
+        dlg.buttons['OK'].invoke()
+        assert dlg.result == {'device': 'auto', 'test_new': False, 'clinvar_decides': True, 'gene_pad': 100}, dlg.result
+        app.advanced_apply(dlg.result)
+        wait_check('pre-check with 100 bases')
+        assert app.runner.e.gene_pad == 100 and val(app, 'mane').endswith('2 genes in MANE, exons ±100 bp'), val(app, 'mane')
+        assert app.excel is None and app.start_button.cget('text') == 'Rewrite Excel', 'Excel file of the old number'
+        z, r = run('Excel with 100 bases')
+        assert app.excel == excel and [x['Gene_List'] for x in z] == ['in scope', 'in scope'], z
+        assert 'widened by 100 bp on each side' in r['Gene list scope'], r['Gene list scope']
+        assert 'Gene list: variants up to 100 bases from an exon are in scope (Advanced settings).' in log()
+        dlg = app.advanced_dialog()
+        dlg.buttons['OK'].invoke()
+        app.advanced_apply(dlg.result)
+        assert app.app_state == 'done' and app.excel == excel, 'OK without a change: nothing happens'
+        assert G.SettingsFile(prog / 'seqverdict.json').get('gene_pad') == 100, 'the number is remembered'
+        app.file_path.d['gene_pad'] = 'x'                # changed by hand: the default counts
+        assert app.gene_pad() == 50
+        app.file_path.d['gene_pad'] = 100
+        app.advanced_apply({'gene_pad': 50})
+        wait_check('pre-check with 50 bases again')
+        assert val(app, 'mane').endswith(', exons ±50 bp')
+        place = app.geometry()
+        app.geometry('+20+420')                             # main window far down: the buttons stay above the taskbar
+        app.update()
+        dlg = app.advanced_dialog()
+        dlg.display()
+        dlg.update()
+        assert 0 <= dlg.winfo_rooty() <= app.winfo_screenheight() - round(80 * app.scale) - dlg.winfo_height(), dlg.geometry()
+        dlg.done(None)
+        app.geometry('+' + place.split('+', 1)[1])
 
         step('0.5.10: "Delete": files, cache and folder gone, the gene list too; then "Use a file…"')
         dlg, state_info, button, delete_button = open_dialog()
@@ -1310,7 +1363,7 @@ def part_mane(tmp):
         wait_s(app, lambda: 'Still missing' in dlg.text.cget('text'), 'first file taken', 20)
         assert f'Still missing: {M.GFF_NAME}. ' in dlg.text.cget('text') and app.mane is None, dlg.text.cget('text')
         assert dlg.text.cget('style') == 'Warn.TLabel' and str(button.cget('text')) == 'Resume'
-        photo(dlg, 'mane-5-one-file')
+        photo(dlg, 'mane-6-one-file')
         (dl / M.GFF_NAME).write_bytes(files_list[M.GFF_NAME])
         dlg.choose_file(str(dl / M.GFF_NAME))
         wait_s(app, lambda: state_info.cget('text') == 'installed', 'second file taken', 20)
@@ -1406,7 +1459,7 @@ def part_s3(tmp, genome):
         photo(dlg, 's3-4-advanced-settings')
         dlg.radio['cpu'].invoke()
         dlg.buttons['OK'].invoke()
-        assert dlg.result == {'device': 'cpu', 'test_new': False, 'clinvar_decides': True}, dlg.result
+        assert dlg.result == {'device': 'cpu', 'test_new': False, 'clinvar_decides': True, 'gene_pad': 50}, dlg.result
         app.advanced_apply(dlg.result)
         assert app.file_path.get('device_choice') == 'cpu' and app.run_mode == 'cpu'
         assert G.SettingsFile(folder / 'seqverdict.json').get('device_choice') == 'cpu'    # stays saved
